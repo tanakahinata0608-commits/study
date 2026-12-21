@@ -1,0 +1,1463 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<script>window.XS_CONF={"app":"axis","version":"b656e285712c"};</script>
+<script>
+/* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
+ * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
+ * - XS.db:アプリの db の代わり。記録は端末(localStorage)に置き、変わった文書だけを GitHub の
+ *   非公開リポジトリ(xs/<app>/…)へ控えめに送る。毎晩の突き合わせ結果(merged/<app>/…)を起動時に取り込む。
+ * Node のテストからは require で使える(window が無い時は module.exports)。 */
+(function () {
+  'use strict';
+
+  var OWNER = 'tanakahinata0608-commits', REPO = 'study-records', BRANCH = 'main';
+  var SALT = 'study-xs-v1:' + OWNER, ITER = 600000, WAIT = 5 * 60 * 1000;
+  var KNOWN_APPS = ['tokinoito', 'axis'];
+  var CHECK_PLAIN = 'xs-ok';
+  var ERR_RECV = '記録を受け取れません(通信と、入口での GitHub の鍵の登録を確かめてください)';
+
+  /* ---------- 小さな道具 ---------- */
+  function toB64(u8) {
+    var s = '', i, n = 0x8000;
+    for (i = 0; i < u8.length; i += n) s += String.fromCharCode.apply(null, u8.subarray(i, i + n));
+    return btoa(s);
+  }
+  function fromB64(b64) {
+    var s = atob(String(b64).replace(/\s+/g, '')), u = new Uint8Array(s.length), i;
+    for (i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+    return u;
+  }
+  function utf8(s) { return new TextEncoder().encode(s); }
+  function fromUtf8(u8) { return new TextDecoder().decode(u8); }
+  function clone(o) { return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
+  function never() { return new Promise(function () { }); }
+  function concat(a, b, c) {
+    var o = new Uint8Array(a.length + b.length + (c ? c.length : 0));
+    o.set(a, 0); o.set(b, a.length); if (c) o.set(c, a.length + b.length); return o;
+  }
+
+  /* ---------- 暗号 ---------- */
+  function makeCrypto(getSubtle) {
+    async function deriveKey(passphrase) {
+      var subtle = getSubtle();
+      var km = await subtle.importKey('raw', utf8(String(passphrase).normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
+      var bits = await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: utf8(SALT), iterations: ITER }, km, 256);
+      return new Uint8Array(bits);
+    }
+    async function encrypt(key, plain) {
+      var subtle = getSubtle();
+      plain = plain instanceof Uint8Array ? plain : new Uint8Array(plain);
+      var sha = new Uint8Array(await subtle.digest('SHA-256', plain));
+      var hk = await subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      var mac = new Uint8Array(await subtle.sign('HMAC', hk, concat(utf8('iv:'), sha)));
+      var iv = mac.slice(0, 12);
+      var ak = await subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']);
+      var ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv: iv }, ak, plain));
+      return concat(utf8('XS1'), iv, ct);
+    }
+    async function decrypt(key, blob) {
+      var subtle = getSubtle();
+      blob = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
+      if (blob.length < 3 + 12 + 16 || blob[0] !== 0x58 || blob[1] !== 0x53 || blob[2] !== 0x31) throw new Error('暗号ファイルの形式(XS1)ではありません');
+      var ak = await subtle.importKey('raw', key, 'AES-GCM', false, ['decrypt']);
+      try {
+        return new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: blob.slice(3, 15) }, ak, blob.slice(15)));
+      } catch (e) { throw new Error('復号できません(合言葉が違うか、ファイルがこわれています)'); }
+    }
+    return { deriveKey: deriveKey, encrypt: encrypt, decrypt: decrypt };
+  }
+
+  /* ---------- XS 本体 ---------- */
+  function create(env) {
+    var conf = env.conf || {};
+    var cryptoApi = makeCrypto(function () { return env.subtle; });
+    var ls = env.localStorage, ss = env.sessionStorage;
+    function lsGet(k) { try { return ls.getItem(k); } catch (e) { return null; } }
+    function lsSet(k, v) { ls.setItem(k, v); }
+    function lsDel(k) { try { ls.removeItem(k); } catch (e) { } }
+    function now() { return env.now(); }
+
+    function getKeyB64() { return lsGet('xs:key'); }
+    function getToken() { return lsGet('xs:token'); }
+    function apiBase() {
+      var h = env.location && env.location.hostname;
+      var a = lsGet('xs:api');
+      if (a && (h === 'localhost' || h === '127.0.0.1')) return a.replace(/\/+$/, '');
+      return 'https://api.github.com';
+    }
+    function repoUrl() { return apiBase() + '/repos/' + OWNER + '/' + REPO; }
+    function contentUrl(path) { return repoUrl() + '/contents/' + path.split('/').map(encodeURIComponent).join('/') + '?ref=' + BRANCH; }
+    function ghHeaders(raw, json) {
+      var h = { Authorization: 'Bearer ' + getToken(), Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+      if (json) h['Content-Type'] = 'application/json';
+      return h;
+    }
+
+    /* ----- アプリごとの記録・送信 ----- */
+    var ctxs = {};
+    var listeners = [];
+    function ctx(app) { return ctxs[app] || (ctxs[app] = { app: app, timer: null, flushing: null, lastSig: null }); }
+    function metaKey(app) { return 'xs:' + app + ':meta'; }
+    function docKey(app, path) { return 'xs:' + app + ':doc:' + path; }
+    function loadMeta(app) {
+      var m = null;
+      try { m = JSON.parse(lsGet(metaKey(app)) || 'null'); } catch (e) { m = null; }
+      m = m && typeof m === 'object' ? m : {};
+      m.shas = m.shas || {}; m.seen = m.seen || {}; m.impT = m.impT || {}; m.dirty = m.dirty || {};
+      return m;
+    }
+    function saveMeta(app, m) { lsSet(metaKey(app), JSON.stringify(m)); }
+    function readDocStr(app, path) { return lsGet(docKey(app, path)); }
+    function docPaths(app) {
+      var pre = 'xs:' + app + ':doc:', out = [], i, k;
+      for (i = 0; i < ls.length; i++) { k = ls.key(i); if (k && k.indexOf(pre) === 0) out.push(k.slice(pre.length)); }
+      return out.sort();
+    }
+
+    function appStatus(app) {
+      var m = loadMeta(app), tok = getToken(), pend = Object.keys(m.dirty).length, sync;
+      if (!tok || lsGet('xs:badtoken') === tok) sync = 'nokey';
+      else if (m.last === 'fail') sync = 'fail';
+      else if (pend > 0) sync = 'pending';
+      else sync = 'ok';
+      return { sync: sync, lastSent: m.lastSent || 0, pending: pend };
+    }
+    function notify(app) {
+      var c = ctx(app), st = appStatus(app), sig = st.sync + '|' + st.lastSent + '|' + st.pending;
+      if (sig === c.lastSig) return;
+      c.lastSig = sig;
+      listeners.slice().forEach(function (l) { if (l.app === app) { try { l.cb(st); } catch (e) { } } });
+    }
+
+    function schedule(app, force) {
+      var c = ctx(app);
+      if (c.timer) {
+        if (!force) return;
+        env.clearTimeout(c.timer); c.timer = null;
+      }
+      var m = loadMeta(app);
+      var delay = force ? 0 : Math.max(0, (m.lastAttempt || 0) + WAIT - now());
+      c.timer = env.setTimeout(function () { c.timer = null; flush(app); }, delay);
+    }
+
+    async function sendOne(app, m, path) {
+      // 戻り値: 'ok' | 'auth' | 'fail'
+      var raw = readDocStr(app, path);
+      if (raw === null) { delete m.dirty[path]; return 'ok'; }
+      var repoPath = 'xs/' + app + '/' + path + '.json';
+      var url = contentUrl(repoPath);
+      var content = toB64(utf8(raw));
+      var keepalive = !!ctx(app).keepalive;
+      async function put(sha) {
+        var body = { message: 'xs ' + app + ' ' + path, content: content, branch: BRANCH };
+        if (sha) body.sha = sha;
+        var opts = { method: 'PUT', headers: ghHeaders(false, true), body: JSON.stringify(body) };
+        if (keepalive) opts.keepalive = true;
+        return env.fetch(url, opts);
+      }
+      try {
+        var res = await put(m.shas[path]);
+        if (res.status === 409 || res.status === 422) {
+          var g = await env.fetch(url, { method: 'GET', headers: ghHeaders(false, false), cache: 'no-store' });
+          if (g.status === 401) return 'auth';
+          if (g.status === 200) {
+            var j = await g.json();
+            m.shas[path] = j.sha;
+            if (String(j.content || '').replace(/\s+/g, '') === content) { delete m.dirty[path]; return 'ok'; } // もう届いている
+            res = await put(j.sha);
+          } else if (g.status === 404) {
+            delete m.shas[path];
+            res = await put(null);
+          } else return 'fail';
+        }
+        if (res.status === 401) return 'auth';
+        if (res.status === 200 || res.status === 201) {
+          var rj = await res.json();
+          if (rj && rj.content && rj.content.sha) m.shas[path] = rj.content.sha;
+          if (readDocStr(app, path) === raw) delete m.dirty[path]; // 送っている間に変わっていたら残す
+          return 'ok';
+        }
+        return 'fail';
+      } catch (e) { return 'fail'; }
+    }
+
+    function flush(app, keepalive) {
+      app = app || conf.app;
+      var c = ctx(app);
+      if (c.flushing) return c.flushing;
+      c.flushing = (async function () {
+        await null; // 代入のあとで finally が走るようにする
+        try {
+          var tok = getToken();
+          if (!tok || lsGet('xs:badtoken') === tok) { notify(app); return; }
+          var m = loadMeta(app);
+          if (!Object.keys(m.dirty).length) { notify(app); return; }
+          c.keepalive = !!keepalive;
+          m.lastAttempt = now(); saveMeta(app, m);
+          var failed = {}, sentAny = false, result = 'ok';
+          for (;;) {
+            var paths = Object.keys(m.dirty).filter(function (p) { return !failed[p]; });
+            if (!paths.length) break;
+            var stop = false, i;
+            for (i = 0; i < paths.length && !stop; i++) {
+              var r = await sendOne(app, m, paths[i]);
+              saveMeta(app, m);
+              if (r === 'auth') { lsSet('xs:badtoken', tok); result = 'auth'; stop = true; }
+              else if (r === 'fail') { failed[paths[i]] = 1; result = 'fail'; stop = true; }
+              else sentAny = true;
+            }
+            if (stop) break;
+          }
+          m = loadMeta(app);
+          if (result === 'ok') { m.last = 'ok'; if (sentAny) m.lastSent = now(); }
+          else if (result === 'fail') m.last = 'fail';
+          saveMeta(app, m);
+          if (result === 'fail') schedule(app);
+          notify(app);
+        } finally { c.flushing = null; c.keepalive = false; }
+      })();
+      return c.flushing;
+    }
+
+    function markDirty(app, path) {
+      var m = loadMeta(app); m.dirty[path] = 1; saveMeta(app, m);
+    }
+
+    function dbDoc(app, path) {
+      return {
+        get: async function () {
+          var s = readDocStr(app, path), d = null;
+          if (s !== null) { try { d = JSON.parse(s); } catch (e) { d = null; } }
+          return { exists: d !== null, data: function () { return clone(d); }, metadata: { fromCache: false } };
+        },
+        set: async function (obj) {
+          var s = JSON.stringify(obj);
+          if (readDocStr(app, path) === s) return;
+          lsSet(docKey(app, path), s);
+          markDirty(app, path);
+          notify(app);
+          schedule(app);
+        },
+        onSnapshot: function () { return function () { }; },
+      };
+    }
+
+    /* ----- merged の取り込み ----- */
+    async function ghRaw(path) {
+      var r = await env.fetch(contentUrl(path), { method: 'GET', headers: ghHeaders(true, false), cache: 'no-store' });
+      if (r.status !== 200) throw new Error(path + ' ' + r.status);
+      return JSON.parse(await r.text());
+    }
+    async function importMerged(app) {
+      var m = loadMeta(app), first = !m.imported, tok = getToken();
+      if (!tok || lsGet('xs:badtoken') === tok) { if (first) throw new Error(ERR_RECV); return; }
+      var fetched = {}, idx;
+      try {
+        idx = await ghRaw('merged/' + app + '/_index.json');
+        var docs = (idx && idx.docs) || {}, todo = [];
+        Object.keys(docs).forEach(function (p) {
+          var local = readDocStr(app, p);
+          if (local !== null && m.seen[p] === docs[p].t) return; // 前に見た版と同じ
+          todo.push(p);
+        });
+        await Promise.all(todo.map(async function (p) { fetched[p] = await ghRaw('merged/' + app + '/' + p + '.json'); }));
+      } catch (e) {
+        if (first) throw new Error(ERR_RECV);
+        return;
+      }
+      var changed = false;
+      Object.keys(fetched).forEach(function (p) {
+        var info = idx.docs[p] || {}, xs = info.xs || 0, doc = fetched[p];
+        var ls0 = readDocStr(app, p), local = null;
+        if (ls0 !== null) { try { local = JSON.parse(ls0); } catch (e) { local = null; } }
+        var lt = local ? (local._t || 0) : 0;
+        var replace = !local || p === 'plan/current' || lt <= xs || lt === m.impT[p];
+        m.seen[p] = info.t;
+        if (replace) {
+          delete doc._xs;
+          lsSet(docKey(app, p), JSON.stringify(doc));
+          m.impT[p] = doc._t || 0;
+          delete m.dirty[p];
+        } else m.dirty[p] = 1; // 端末のほうが新しい:残して送る
+        changed = true;
+      });
+      m.imported = true;
+      saveMeta(app, m);
+      if (changed) notify(app);
+    }
+
+    /* ----- 起動 ----- */
+    async function boot() {
+      var app = conf.app;
+      if (!getKeyB64()) { env.location.assign('../'); return never(); }
+      if (conf.version) {
+        try {
+          var vr = await env.fetch('./version.json', { cache: 'no-store' });
+          if (vr.status === 200) {
+            var v = await vr.json();
+            if (v && v.version && v.version !== conf.version) {
+              var flag = null; try { flag = ss.getItem('xs:reloaded'); } catch (e) { }
+              if (flag !== v.version) {
+                try { ss.setItem('xs:reloaded', v.version); } catch (e) { }
+                env.location.reload();
+                return never();
+              }
+            }
+          }
+        } catch (e) { /* 版が見られなくても進む */ }
+      }
+      await importMerged(app);
+      flush(app); // 起動時に残りを送る(待たない)
+    }
+
+    /* ----- データの取得(復号) ----- */
+    async function fetchJson(url) {
+      var kb = getKeyB64();
+      if (!kb) throw new Error('合言葉の鍵がありません(入口で合言葉を入れてください)');
+      var r = await env.fetch(url + '.enc');
+      if (!r.ok) throw new Error(url + ' ' + r.status);
+      var buf = new Uint8Array(await r.arrayBuffer()), plain;
+      try { plain = await cryptoApi.decrypt(fromB64(kb), buf); }
+      catch (e) { throw new Error('データを開けません。合言葉が違うか、データがこわれています(入口で合言葉を入れ直してください)'); }
+      return JSON.parse(fromUtf8(plain));
+    }
+
+    /* ----- 引き継ぎ用の文字列 ----- */
+    function exportAll(app) {
+      app = app || conf.app;
+      var docs = {};
+      docPaths(app).forEach(function (p) { try { docs[p] = JSON.parse(readDocStr(app, p)); } catch (e) { } });
+      return JSON.stringify({ format: 'xs-export-1', app: app, at: now(), docs: docs });
+    }
+    function importAll(str, app) {
+      app = app || conf.app;
+      var o;
+      try { o = JSON.parse(str); } catch (e) { o = null; }
+      if (!o || o.format !== 'xs-export-1' || !o.docs || typeof o.docs !== 'object') throw new Error('引き継ぎ用の文字列ではありません');
+      if (o.app !== app) throw new Error('別のアプリの記録です(' + o.app + ')');
+      var imported = 0, skipped = 0, m = loadMeta(app);
+      Object.keys(o.docs).forEach(function (p) {
+        var inc = o.docs[p], s = readDocStr(app, p), local = null;
+        if (s !== null) { try { local = JSON.parse(s); } catch (e) { local = null; } }
+        if (local && (inc && inc._t || 0) <= (local._t || 0)) { skipped++; return; }
+        lsSet(docKey(app, p), JSON.stringify(inc)); m.dirty[p] = 1; imported++;
+      });
+      saveMeta(app, m);
+      notify(app);
+      if (imported) schedule(app, true);
+      return { imported: imported, skipped: skipped };
+    }
+
+    /* ----- 入口の部品 ----- */
+    async function setPassphrase(pass, checkUrl) {
+      var key = await cryptoApi.deriveKey(pass);
+      var r = await env.fetch(checkUrl || './check.enc');
+      if (!r.ok) throw new Error('確かめ用のファイルが取れません(' + r.status + ')');
+      var ok = false;
+      try { ok = fromUtf8(await cryptoApi.decrypt(key, new Uint8Array(await r.arrayBuffer()))) === CHECK_PLAIN; } catch (e) { ok = false; }
+      if (!ok) return false;
+      lsSet('xs:key', toB64(key));
+      return true;
+    }
+    async function checkToken(tok) {
+      var r;
+      try { r = await env.fetch(repoUrl(), { method: 'GET', headers: { Authorization: 'Bearer ' + tok, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, cache: 'no-store' }); }
+      catch (e) { throw new Error('GitHub につながりません'); }
+      if (r.status !== 200) return false;
+      setToken(tok);
+      return true;
+    }
+    function setToken(tok) {
+      lsSet('xs:token', tok);
+      lsDel('xs:badtoken');
+      KNOWN_APPS.forEach(function (a) { if (Object.keys(loadMeta(a).dirty).length) schedule(a, true); notify(a); });
+    }
+
+    var XS = {
+      app: conf.app || null,
+      version: conf.version || null,
+      boot: boot,
+      fetchJson: fetchJson,
+      db: { doc: function (path) { return dbDoc(conf.app, path); } },
+      status: function () { var s = appStatus(conf.app); return { sync: s.sync, lastSent: s.lastSent }; },
+      onStatus: function (cb, app) {
+        var l = { cb: cb, app: app || conf.app }; listeners.push(l);
+        return function () { var i = listeners.indexOf(l); if (i >= 0) listeners.splice(i, 1); };
+      },
+      appStatus: appStatus,
+      flush: function (app) { return flush(app || conf.app); },
+      exportAll: exportAll,
+      importAll: importAll,
+      hasKey: function () { return !!getKeyB64(); },
+      hasToken: function () { return !!getToken(); },
+      clearKey: function () { lsDel('xs:key'); },
+      setPassphrase: setPassphrase,
+      checkToken: checkToken,
+      setToken: setToken,
+      crypto: cryptoApi,
+      knownApps: KNOWN_APPS.slice(),
+    };
+
+    // 画面を隠した時・閉じる時はすぐ送る
+    if (conf.app && KNOWN_APPS.indexOf(conf.app) >= 0) {
+      if (env.document && env.document.addEventListener) {
+        env.document.addEventListener('visibilitychange', function () {
+          if (env.document.visibilityState === 'hidden') flush(conf.app, true);
+        });
+      }
+      if (env.addEventListener) env.addEventListener('pagehide', function () { flush(conf.app, true); });
+    }
+    return XS;
+  }
+
+  function browserEnv() {
+    var w = window;
+    return {
+      localStorage: w.localStorage, sessionStorage: w.sessionStorage,
+      fetch: function () { return w.fetch.apply(w, arguments); },
+      location: w.location,
+      now: function () { return Date.now(); },
+      setTimeout: function (f, ms) { return w.setTimeout(f, ms); },
+      clearTimeout: function (id) { w.clearTimeout(id); },
+      document: w.document,
+      addEventListener: function (t, f) { w.addEventListener(t, f); },
+      subtle: (w.crypto || {}).subtle,
+      conf: w.XS_CONF || {},
+    };
+  }
+
+  var api = { create: create, crypto: makeCrypto(function () { return globalThis.crypto.subtle; }) };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (typeof window !== 'undefined' && window.document) window.XS = create(browserEnv());
+})();
+
+</script>
+
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Axis</title>
+<meta name="claude:search" content="Axis:英文法・語法 Vintage の学習アプリ。次にやることを1つずつ出し、解き直しの日も自動で決めます。スマホの縦画面向け。">
+<style>
+:root{--bg:#f5f0e4;--card:#fffdf7;--ink:#2a2622;--sub:#6b635a;--line:#d9d0bf;--red:#b3261e;--accent:#3d5a4a;--accent-ink:#fff;--warn:#fff1d6;--warnink:#6b4a00;--ok:#2f6b3f;--ng:#9b2d2d;--tri:#8a6a00}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1a17;--card:#262320;--ink:#ebe4d8;--sub:#a89f91;--line:#403b34;--red:#ff8f85;--accent:#8fb59f;--accent-ink:#13201a;--warn:#3a2f14;--warnink:#f1d9a0;--ok:#8fd0a0;--ng:#ff9d9d;--tri:#e0c066}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:"Hiragino Mincho ProN","Yu Mincho","Noto Serif JP","BIZ UDPMincho",serif;font-size:17px;line-height:1.7;-webkit-text-size-adjust:100%}
+#app{max-width:640px;margin:0 auto;min-height:100vh;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+main{flex:1;padding:12px 16px 150px;overflow-wrap:anywhere}
+.pad{padding:16px}.muted{color:var(--sub)}
+h1{font-size:1.15rem;margin:.2em 0 .6em;font-weight:700}
+h2{font-size:1.05rem;margin:1.2em 0 .4em;font-weight:700;border-bottom:1px solid var(--line);padding-bottom:.2em}
+p{margin:.4em 0}
+.brand{font-size:12px;color:var(--sub);letter-spacing:.15em;margin:0;font-family:system-ui,sans-serif}
+#banner:empty{display:none}
+#banner{padding:8px 16px;font-size:16px;font-family:system-ui,"Yu Gothic",sans-serif}
+.b-local{background:var(--warn);color:var(--warnink)}
+.b-err{background:#7a1f1f;color:#fff}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;max-width:640px;margin:0 auto;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}
+nav button{flex:1;min-height:56px;background:none;border:0;border-top:3px solid transparent;color:var(--sub);font:inherit;font-size:16px;cursor:pointer}
+nav button[aria-current=page]{color:var(--ink);font-weight:700;border-top-color:var(--accent)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:16px;margin:12px 0}
+.big{font-size:1.6rem;line-height:1.4;font-weight:700;margin:.2em 0}
+.kicker{color:var(--sub);font-size:16px;margin:0}
+button.btn,a.btn{display:block;width:100%;min-height:52px;padding:10px 16px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-ink);font:inherit;font-size:1.05rem;font-weight:700;text-align:center;text-decoration:none;cursor:pointer;margin:10px 0}
+button.btn.sec,a.btn.sec{background:transparent;color:var(--ink);border-color:var(--line)}
+button.btn[disabled]{opacity:.45;cursor:default}
+button.small{min-height:44px;padding:6px 14px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-size:16px;border-radius:6px;cursor:pointer}
+button.small[aria-pressed=true]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.bar{position:fixed;left:0;right:0;bottom:calc(56px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto;padding:8px 16px;background:linear-gradient(to top,var(--bg) 78%,transparent);z-index:4;display:flex;gap:10px;flex-wrap:wrap}
+.bar .btn{margin:0;flex:1 1 40%}
+.facts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px;text-align:center}
+.facts div{border:1px solid var(--line);border-radius:6px;padding:8px 4px;background:var(--card)}
+.facts b{display:block;font-size:1.3rem}
+.facts span{font-size:16px;color:var(--sub)}
+.meta{font-size:16px;color:var(--sub);margin:0 0 6px;font-family:system-ui,"Yu Gothic",sans-serif}
+.ja{font-size:17px;margin:.2em 0 .5em}
+.q{font-size:1.15rem;line-height:1.95;margin:.4em 0 .8em;white-space:pre-wrap}
+.q .u,.u{text-decoration:underline;text-underline-offset:3px}
+.b{font-weight:700}.r{color:var(--red)}
+.opt{display:block;width:100%;min-height:48px;text-align:left;padding:8px 12px;margin:8px 0;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-size:1.1rem;cursor:pointer;font-family:system-ui,"Segoe UI",sans-serif}
+.opt[aria-pressed=true]{border:2px solid var(--accent);background:var(--bg)}
+.opt.right{border:2px solid var(--ok)}
+.opt.wrong{border:2px solid var(--ng)}
+.opt[disabled]{opacity:1}
+.tiles,.picked{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+.tile{min-height:44px;padding:6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-size:1.1rem;cursor:pointer;font-family:system-ui,"Segoe UI",sans-serif}
+.tile.used{opacity:.3}
+.picked{min-height:56px;border-bottom:2px solid var(--sub);padding-bottom:6px}
+.picked .tile{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.errq{font-size:1.15rem;line-height:2.2;margin:.4em 0 .8em;white-space:pre-wrap}
+.ebtn{min-height:44px;min-width:44px;padding:2px 6px;margin:0 2px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--ink);font:inherit;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.ebtn[aria-pressed=true]{background:var(--accent);color:var(--accent-ink)}
+.ebtn.right{border:2px solid var(--ok)}.ebtn.wrong{border:2px solid var(--ng)}
+input[type=text]{width:100%;min-height:48px;font:inherit;font-size:18px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);margin:6px 0;font-family:system-ui,"Segoe UI",sans-serif}
+.res{font-size:1.3rem;font-weight:700;margin:.2em 0}
+.res.o{color:var(--ok)}.res.t{color:var(--tri)}.res.x{color:var(--ng)}
+.ans{margin:.6em 0;padding:8px 12px;border-left:4px solid var(--red);background:var(--card);font-size:1.1rem;font-family:system-ui,"Segoe UI",sans-serif}
+.ans b{color:var(--red)}
+.tr{margin:.6em 0;font-size:17px}
+.exp{margin:.8em 0;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:16px}
+.exp .lbl{display:inline-block;font-size:14px;color:var(--sub);border:1px solid var(--line);border-radius:10px;padding:0 8px;margin-right:6px;font-family:system-ui,sans-serif}
+.exp p{white-space:pre-wrap}
+.head{font-weight:700;color:var(--accent);font-size:17px}
+.tag{color:var(--sub);font-size:16px}
+.lnk{display:inline;min-height:0;border:0;background:none;color:var(--accent);font:inherit;text-decoration:underline;padding:0 2px;cursor:pointer}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}
+.mark{display:inline-block;min-width:1.6em;text-align:center;font-weight:700}
+.mark.o{color:var(--ok)}.mark.t{color:var(--tri)}.mark.x{color:var(--ng)}
+.row{display:flex;align-items:center;gap:10px;min-height:48px;width:100%;padding:6px 8px;margin:0;border:0;border-bottom:1px solid var(--line);background:none;color:var(--ink);font:inherit;font-size:16px;text-align:left;cursor:pointer}
+.row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.progress{height:10px;background:var(--line);border-radius:5px;overflow:hidden}
+.progress i{display:block;height:100%;background:var(--accent)}
+table.t{width:100%;border-collapse:collapse;font-size:16px}
+table.t td,table.t th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.tbl{overflow-x:auto;margin:.6em 0;max-width:100%}
+.tbl table{border-collapse:collapse;font-size:16px}
+.tbl td,.tbl th{border:1px solid var(--line);padding:4px 8px}
+.colbody{white-space:pre-wrap;font-size:17px}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:12px;padding:0 10px;font-size:16px;margin-right:6px}
+.warn{background:var(--warn);color:var(--warnink);padding:8px 12px;border-radius:6px;font-size:16px}
+.hint{color:var(--red);font-size:16px;min-height:1.4em;margin:2px 0}
+.topbtn{display:flex;gap:8px;margin:4px 0 8px}
+.topbtn .small{flex:0 0 auto}
+.ok{color:var(--ok);font-weight:700}.ng{color:var(--ng);font-weight:700}
+table.t td:nth-child(n+2){white-space:nowrap}
+
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="banner" role="status"></div>
+  <main id="main" aria-live="polite"><p class="muted pad">読み込み中…</p></main>
+  <nav id="nav" aria-label="切り替え"></nav>
+</div>
+<script>
+/* Vintage アプリの計算部分(画面に依存しない)。Node でもブラウザでも動く */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.VLogic = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+  var L = {};
+  var CIRC = '①②③④⑤';
+  var SEED_DAYS = 4, FIN_WINDOW = 5;
+  var DEFAULT_PLAN = {
+    phases: [
+      { end: '2027-01-10', ranges: [[150, 847]] },
+      { start: '2027-01-18', end: '2027-01-27', ranges: [[848, 1323]] },
+      { start: '2027-01-28', end: '2027-02-12', ranges: [[1514, 1541], [1542, 1596], [1324, 1513]], optional: true, maxNew: 20 }
+    ],
+    offDays: ['2026-12-29', '2027-01-05', '2027-01-16', '2027-01-17', '2027-01-24', '2027-02-01', '2027-02-03', '2027-02-05', '2027-02-08', '2027-02-10', '2027-02-11', '2027-02-13', '2027-02-16', '2027-02-19'],
+    maxNew: 60, exams: ['2027-01-16', '2027-02-19'], testDay: 0, testSize: 20, note: ''
+  };
+  L.CIRC = CIRC; L.DEFAULT_PLAN = DEFAULT_PLAN;
+
+  /* ---------- 日付 ---------- */
+  function p2(n) { return n < 10 ? '0' + n : '' + n; }
+  L.ymd = function (d) { return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()); };
+  function toUtc(s) { var m = /^(\d+)-(\d+)-(\d+)$/.exec(s); return Date.UTC(+m[1], +m[2] - 1, +m[3]); }
+  L.addDays = function (s, n) { var d = new Date(toUtc(s) + n * 86400000); return d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate()); };
+  L.diffDays = function (a, b) { return Math.round((toUtc(b) - toUtc(a)) / 86400000); };
+  L.dow = function (s) { return new Date(toUtc(s)).getUTCDay(); };
+  L.isOff = function (s, plan) { return (plan.offDays || []).indexOf(s) >= 0; };
+  L.countStudyDays = function (from, to, off) {
+    var n = 0, o = off || [];
+    for (var d = from; L.diffDays(d, to) >= 0; d = L.addDays(d, 1)) if (o.indexOf(d) < 0) n++;
+    return n;
+  };
+
+  /* ---------- 計画 ---------- */
+  L.normPlan = function (p) {
+    var o = JSON.parse(JSON.stringify(DEFAULT_PLAN)), k;
+    if (p && typeof p === 'object') for (k in p) if (p[k] != null && k.charAt(0) !== '_') o[k] = p[k];
+    if (!Array.isArray(o.phases) || !o.phases.length) o.phases = JSON.parse(JSON.stringify(DEFAULT_PLAN.phases));
+    o.phases = o.phases.map(function (ph) { return { start: ph.start || '', end: ph.end || '', ranges: (ph.ranges || []).filter(function (r) { return r.length === 2; }), optional: !!ph.optional, maxNew: ph.maxNew || 0 }; });
+    ['offDays', 'exams'].forEach(function (f) { if (!Array.isArray(o[f])) o[f] = DEFAULT_PLAN[f].slice(); });
+    o.maxNew = +o.maxNew || 60; o.testSize = +o.testSize || 20; o.testDay = (o.testDay === 0 || +o.testDay) ? +o.testDay : 0; o.note = String(o.note || '');
+    return o;
+  };
+
+  /* ---------- 判定 ---------- */
+  function norm(s) {
+    s = String(s == null ? '' : s).normalize('NFKC').toLowerCase().replace(/[’‘`´]/g, "'").replace(/\s+/g, ' ').trim();
+    return s.replace(/[\s.,!?;:。．、]+$/, '').trim();
+  }
+  L.norm = norm;
+  function expandBrackets(s) { // A[B] → A と B(直前の1語の置きかえ)
+    var m = /(\S+)\[([^\]]+)\]/.exec(s);
+    if (!m) return [s];
+    var pre = s.slice(0, m.index), post = s.slice(m.index + m[0].length), out = [];
+    expandBrackets(post).forEach(function (t) { out.push(pre + m[1] + t); out.push(pre + m[2] + t); });
+    return out;
+  }
+  function expandParens(s) { // (x) は省略できる
+    var m = /\(([^()]*)\)/.exec(s);
+    if (!m) return [s];
+    var pre = s.slice(0, m.index), post = s.slice(m.index + m[0].length), out = [];
+    expandParens(post).forEach(function (t) { out.push(pre + t); out.push(pre + m[1] + t); });
+    return out;
+  }
+  L.expandAns = function (ans) {
+    var s = String(ans || '').normalize('NFKC').replace(/\s*\([^)]*不要\)/g, '');
+    var seen = {}, out = [];
+    s.split(/\s*\/\s*/).forEach(function (alt) {
+      expandBrackets(alt).forEach(function (b) { expandParens(b).forEach(function (c) { var n = norm(c); if (n && !seen[n]) { seen[n] = 1; out.push(n); } }); });
+    });
+    return out;
+  };
+  L.circNum = function (s) { var m = /[①-⑤]/.exec(String(s || '')); return m ? CIRC.indexOf(m[0]) : -1; };
+  L.errorFix = function (ans) { var m = /→\s*(.+)$/.exec(String(ans || '')); return m ? m[1].trim() : ''; };
+  L.blankCount = function (q) { return (String(q || '').match(/\(\s\)/g) || []).length; };
+  L.gradeText = function (input, ans) { var u = norm(input); return !!u && L.expandAns(ans).indexOf(u) >= 0; };
+  // q: 問題, input: choice/error=選んだ番号(0始まり)・order=語の配列・fill=打った文字の配列
+  L.grade = function (q, input) {
+    if (q.type === 'choice' || q.type === 'error') return input != null && input >= 0 && input === L.circNum(q.ans);
+    if (q.type === 'order') return L.gradeText((input || []).join(' '), q.ans);
+    if (q.type === 'fill') return L.gradeText((input || []).filter(function (x) { return String(x).trim(); }).join(' '), q.ans);
+    return !!input;
+  };
+  L.markOf = function (correct, confident) { return !correct ? 'x' : confident ? 'o' : 't'; };
+
+  /* ---------- 本の印(**太字** ‹赤字› __下線__ →[リンク]) ---------- */
+  L.parseMarkup = function (s) {
+    s = String(s == null ? '' : s);
+    var out = [], buf = '', b = false, r = false, u = false, i = 0, m;
+    function flush() { if (buf) { out.push({ t: 'text', s: buf, b: b, r: r, u: u }); buf = ''; } }
+    while (i < s.length) {
+      if (s.substr(i, 2) === '**') { flush(); b = !b; i += 2; }
+      else if (s.substr(i, 2) === '__') { flush(); u = !u; i += 2; }
+      else if (s.charAt(i) === '‹') { flush(); r = true; i++; }
+      else if (s.charAt(i) === '›') { flush(); r = false; i++; }
+      else if (s.charAt(i) === '→' && (m = /^→\[([^\]]+)\]/.exec(s.slice(i)))) {
+        flush();
+        var id = m[1].trim(), kind = /^[\d,\s]+$/.test(id) ? 'q' : /^S\d+$/.test(id) ? 'S' : 'col';
+        out.push({ t: 'link', kind: kind, id: kind === 'q' ? parseInt(id, 10) : kind === 'S' ? parseInt(id.slice(1), 10) : id, label: '→' + m[1], b: b, r: r, u: u });
+        i += m[0].length;
+      } else { buf += s.charAt(i); i++; }
+    }
+    flush(); return out;
+  };
+
+  /* ---------- 記録(marks) ---------- */
+  function copy(o) { return JSON.parse(JSON.stringify(o)); }
+  L.newRec = function (res, today) {
+    return { h: [[today, res]], st: res === 'o' ? 'done' : 'd1', due: res === 'o' ? '' : L.addDays(today, 1), ng: 0, memo: '', cause: '' };
+  };
+  function failed(r, today) { r.st = r.st === 'fin' ? 'fin' : 'd1'; r.due = L.addDays(today, 1); r.ng = (r.ng || 0) + 1; }
+  // 解き直し・仕上げでの結果
+  L.applyReview = function (rec, res, today) {
+    var r = copy(rec); r.h.push([today, res]);
+    if (res === 'o') {
+      if (r.st === 'd1') { r.st = 'd7'; r.due = L.addDays(today, 7); }
+      else if (r.st === 'd7') { r.st = (r.ng || 0) >= 2 ? 'fin' : 'done'; r.due = ''; }
+      else if (r.st === 'fin') { r.st = 'done'; r.due = ''; }
+    } else failed(r, today);
+    return r;
+  };
+  // 週末テスト:落とした(×)だけ d1 に入れる。ほかは履歴だけ
+  L.applyTest = function (rec, res, today) {
+    if (!rec) return L.newRec(res, today);
+    var r = copy(rec); r.h.push([today, res, 't']);
+    if (res === 'x') { r.st = 'd1'; r.due = L.addDays(today, 1); r.ng = (r.ng || 0) + 1; }
+    return r;
+  };
+  L.lastRes = function (rec) { return rec && rec.h && rec.h.length ? rec.h[rec.h.length - 1][1] : ''; };
+  L.dueReviews = function (recs, today) {
+    var out = [];
+    Object.keys(recs).forEach(function (k) { var r = recs[k]; if (r && (r.st === 'd1' || r.st === 'd7') && r.due && r.due <= today) out.push({ n: +k, due: r.due }); });
+    out.sort(function (a, b) { return a.due < b.due ? -1 : a.due > b.due ? 1 : a.n - b.n; });
+    return out.map(function (x) { return x.n; });
+  };
+  L.finWindow = function (today, exams) {
+    var best = null;
+    (exams || []).forEach(function (e) { var d = L.diffDays(today, e); if (d >= 1 && d <= FIN_WINDOW && (!best || d < best.daysLeft)) best = { exam: e, daysLeft: d }; });
+    return best;
+  };
+  L.finPool = function (recs, today) {
+    var out = [];
+    Object.keys(recs).forEach(function (k) { var r = recs[k]; if (r && r.st === 'fin' && (!r.due || r.due <= today)) out.push(+k); });
+    return out.sort(function (a, b) { return a - b; });
+  };
+  L.finQuota = function (count, daysLeft) { return daysLeft > 0 ? Math.ceil(count / daysLeft) : count; };
+
+  /* ---------- 最初の記録(seed) ---------- */
+  // items: [{n, d, h:['o','x',…]}]
+  L.makeSeed = function (items, today) {
+    var recs = {}, pend = [];
+    items.slice().sort(function (a, b) { return a.n - b.n; }).forEach(function (it) {
+      if (!it.h || !it.h.length) return;
+      var allO = it.h.every(function (x) { return x === 'o'; });
+      var rec = { h: it.h.map(function (x) { return [it.d, x]; }), st: allO ? 'done' : 'd1', due: '', ng: it.h.slice(1).filter(function (x) { return x !== 'o'; }).length, memo: '', cause: '' };
+      recs[it.n] = rec; if (!allO) pend.push(it.n);
+    });
+    pend.forEach(function (n, i) { recs[n].due = L.addDays(today, Math.floor(i * SEED_DAYS / pend.length)); });
+    return recs;
+  };
+  L.markToRes = function (m) { return m === '○' ? 'o' : m === '△' ? 't' : 'x'; }; // ? は × と同じ
+
+  /* ---------- 今日の新しい問題 ---------- */
+  // その期の「今日」:{idx, phase, queue:[n…], days, base, blocked}
+  // isSolved(n): 解いたか。have: 本にある問題番号の集合 {n:1}
+  L.pickPhase = function (today, plan, isSolved, have, ahead) {
+    var i, ph, q;
+    for (i = 0; i < plan.phases.length; i++) {
+      ph = plan.phases[i]; q = [];
+      ph.ranges.forEach(function (r) { for (var n = r[0]; n <= r[1]; n++) if (have[n] && !isSolved(n)) q.push(n); });
+      if (!q.length) continue;
+      if (ph.start && today < ph.start && !(ahead && ahead[i])) return { idx: i, phase: ph, queue: q, blocked: true };
+      return { idx: i, phase: ph, queue: q, blocked: false };
+    }
+    return null;
+  };
+  L.dailyBase = function (today, plan, pp) {
+    var ph = pp.phase, off = plan.offDays, from = today;
+    if (!ph.end) return Math.min(pp.queue.length, ph.maxNew || plan.maxNew);
+    var days = L.countStudyDays(from, ph.end, off), over = false;
+    if (days < 1) { days = 1; over = true; }
+    var cap = ph.maxNew || plan.maxNew;
+    return { n: Math.min(Math.ceil(pp.queue.length / days), cap), days: days, over: over };
+  };
+  // 新しい Section の途中では切らない。±5問まで。queue は [{n,sec}]
+  L.sectionAdjust = function (target, queue) {
+    if (target <= 0) return 0;
+    if (target >= queue.length) return queue.length;
+    var cut = target; // queue[cut-1] が最後に出す問題
+    if (queue[cut - 1].sec !== queue[cut].sec) return cut;
+    var up = 0, dn = 0;
+    while (cut + up < queue.length && queue[cut + up].sec === queue[cut - 1].sec) up++;
+    while (cut - dn - 1 >= 0 && queue[cut - dn - 1].sec === queue[cut].sec) dn++;
+    var canUp = up <= 5, canDn = dn <= 5 && cut - dn > 0;
+    if (canUp && (!canDn || up <= dn)) return cut + up;
+    if (canDn) return cut - dn;
+    return cut;
+  };
+  L.decideNew = function (today, plan, pp, secOf) {
+    if (!pp || pp.blocked || L.isOff(today, plan)) return { nums: [], days: pp ? 0 : 0 };
+    var b = L.dailyBase(today, plan, pp), t = typeof b === 'number' ? b : b.n;
+    var q = pp.queue.map(function (n) { return { n: n, sec: secOf(n) }; });
+    var c = L.sectionAdjust(t, q);
+    return { nums: pp.queue.slice(0, c), days: b.days || 0, over: !!b.over };
+  };
+
+  /* ---------- 週末テスト ---------- */
+  L.shuffle = function (a, rnd) { a = a.slice(); for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(rnd() * (i + 1)), t = a[i]; a[i] = a[j]; a[j] = t; } return a; };
+  L.pickTest = function (recs, today, size, rnd) {
+    var week = [], old = [], from = L.addDays(today, -6);
+    Object.keys(recs).forEach(function (k) { var r = recs[k]; if (!r || !r.h || !r.h.length) return; (r.h[0][0] >= from ? week : old).push(+k); });
+    week = L.shuffle(week, rnd); old = L.shuffle(old, rnd);
+    var hw = Math.floor(size / 2), a = week.slice(0, hw), b = old.slice(0, size - a.length);
+    if (a.length + b.length < size) a = a.concat(week.slice(a.length, a.length + size - a.length - b.length));
+    if (a.length + b.length < size) b = old.slice(0, size - a.length);
+    return L.shuffle(a.concat(b), rnd).slice(0, size);
+  };
+
+  /* ---------- 次にやること ---------- */
+  // c: {dueNums, finNums, newNums, testNums} はいずれも「今日これから残っている」問題番号
+  L.nextAction = function (c) {
+    if (c.dueNums && c.dueNums.length) return { kind: 'review', count: c.dueNums.length };
+    if (c.finNums && c.finNums.length) return { kind: 'fin', count: c.finNums.length };
+    if (c.newNums && c.newNums.length) return { kind: 'new', count: c.newNums.length };
+    if (c.testNums && c.testNums.length) return { kind: 'test', count: c.testNums.length };
+    return { kind: 'done', count: 0 };
+  };
+  L.perQuestionMinutes = function (ch) { return ch >= 1 && ch <= 16 ? 0.9 : ch >= 22 && ch <= 26 ? 0.6 : ch === 30 ? 2.0 : 0.7; };
+  L.REVIEW_MIN = 0.7; L.TEST_MIN = 0.5;
+  L.estMinutes = function (o) {
+    var m = (o.newChs || []).reduce(function (s, ch) { return s + L.perQuestionMinutes(ch); }, 0);
+    m += ((o.review || 0) + (o.fin || 0)) * L.REVIEW_MIN + (o.test || 0) * L.TEST_MIN;
+    return Math.round(m);
+  };
+  L.projectFinish = function (remaining, perDay, today, off) {
+    if (remaining <= 0) return today;
+    if (!perDay || perDay <= 0) return null;
+    var need = Math.ceil(remaining / perDay), d = today, n = 0, guard = 0;
+    while (guard++ < 800) { if ((off || []).indexOf(d) < 0) { n++; if (n >= need) return d; } d = L.addDays(d, 1); }
+    return null;
+  };
+
+  /* ---------- 統計 ---------- */
+  L.chapterOf = function (n, chapters) { for (var i = 0; i < chapters.length; i++) if (n >= chapters[i].from && n <= chapters[i].to) return chapters[i]; return null; };
+  L.chapterStat = function (ch, recs, have) {
+    var s = { o: 0, t: 0, x: 0, total: 0, solved: 0 };
+    for (var n = ch.from; n <= ch.to; n++) {
+      if (!have[n]) continue;
+      s.total++;
+      var r = recs[n]; if (!r) continue;
+      s.solved++; s[L.lastRes(r)] = (s[L.lastRes(r)] || 0) + 1;
+    }
+    s.finished = s.total > 0 && s.solved === s.total;
+    return s;
+  };
+  L.todayRate = function (dailyList) { // 直近の新しい問題数の平均(0問の日は除く)
+    var v = dailyList.filter(function (d) { return d && d.new > 0; }).map(function (d) { return d.new; });
+    return v.length ? v.reduce(function (a, b) { return a + b; }, 0) / v.length : 0;
+  };
+  L.runs = function (nums) { // 昇順の番号 → [[from,to],…]
+    var out = [], a = nums.slice().sort(function (x, y) { return x - y; });
+    a.forEach(function (n) { var l = out[out.length - 1]; if (l && n === l[1] + 1) l[1] = n; else if (!l || n > l[1]) out.push([n, n]); });
+    return out;
+  };
+  L.fmtMd = function (s) { var m = /^\d+-(\d+)-(\d+)$/.exec(s || ''); return m ? (+m[1]) + '/' + (+m[2]) : ''; };
+  return L;
+});
+
+</script>
+<script>
+/* Vintage アプリ(画面と保存)。計算は logic.js(VLogic)。本文はすべて textContent で入れる */
+(async function () {
+  'use strict';
+  var L = VLogic;
+  var main = document.getElementById('main'), nav = document.getElementById('nav'), banner = document.getElementById('banner');
+
+  /* ---------- 小道具 ---------- */
+  function h(tag, props) {
+    var e = document.createElement(tag), k, i, c;
+    props = props || {};
+    for (k in props) {
+      if (k === 'class') e.className = props[k];
+      else if (k === 'text') e.textContent = props[k];
+      else if (k.slice(0, 2) === 'on') e.addEventListener(k.slice(2), props[k]);
+      else if (props[k] !== false && props[k] != null) e.setAttribute(k, props[k]);
+    }
+    for (i = 2; i < arguments.length; i++) {
+      c = arguments[i]; if (c == null || c === false) continue;
+      e.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+    }
+    return e;
+  }
+  function btn(text, fn, cls) { return h('button', { class: 'btn ' + (cls || ''), text: text, onclick: fn, type: 'button' }); }
+  function small(text, fn, pressed) { return h('button', { class: 'small', text: text, onclick: fn, type: 'button', 'aria-pressed': pressed === undefined ? false : String(!!pressed) }); }
+  function clear(e) { while (e.firstChild) e.removeChild(e.firstChild); return e; }
+  function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 満杯など */ } }
+  function lsDel(k) { try { localStorage.removeItem(k); } catch (e) { } }
+  function pad3(n) { return ('00' + n).slice(-3); }
+  function pad2(n) { return ('0' + n).slice(-2); }
+  function copy(o) { return o == null ? o : JSON.parse(JSON.stringify(o)); }
+  var params = new URLSearchParams(location.search);
+  var XSV = window.XS || null; // XS 版(GitHub Pages)の時だけ入る。Artifact 版では null で、今までと同じ動き
+  var db = null, usingLocal = true, dbError = '';
+  function today() { return (!db && !XSV && params.get('today')) || L.ymd(new Date()); }
+  function setBanner() {
+    clear(banner); banner.className = '';
+    var xst = XSV ? XSV.status().sync : '';
+    if (Store.failed || xst === 'fail') { banner.className = 'b-err'; banner.textContent = '保存できていません(手元に残して、あとで送ります)。'; }
+    else if (xst === 'nokey') { banner.className = 'b-err'; banner.textContent = '記録を送る鍵が未登録です(入口で登録)'; }
+    else if (usingLocal) { banner.className = 'b-local'; banner.textContent = 'この端末だけに保存中' + (dbError ? '(' + dbError + ')' : ''); }
+  }
+
+  /* ---------- 保存(1つの文書への書き込みは1つずつ・変わった時だけ) ---------- */
+  var Store = {
+    docs: {}, saved: {}, dirty: {}, busy: {}, failed: false, timer: null,
+    async load(path) {
+      var data = null;
+      if (db) {
+        var snap = await db.doc(path).get();
+        if (snap && !snap.exists && snap.metadata && snap.metadata.fromCache) throw new Error('記録をまだ受け取れていません');
+        data = snap && snap.exists ? JSON.parse(JSON.stringify(snap.data())) : null;
+        var un = lsGet('vt:unsent:' + path), ud = null;
+        if (un) { try { ud = JSON.parse(un); } catch (e) { ud = null; } }
+        if (ud && (!data || (ud._t || 0) > (data._t || 0))) { this.saved[path] = JSON.stringify(data); this.docs[path] = ud; this.dirty[path] = true; this.pump(path); return ud; }
+        if (un) lsDel('vt:unsent:' + path);
+      } else { var s = lsGet('vt:' + path); data = s ? JSON.parse(s) : null; }
+      this.docs[path] = data; this.saved[path] = JSON.stringify(data);
+      return data;
+    },
+    save(path, data) {
+      this.docs[path] = data;
+      if (JSON.stringify(data) === this.saved[path]) return;
+      data._t = Date.now();
+      var s = JSON.stringify(data);
+      if (!db) { lsSet('vt:' + path, s); this.saved[path] = s; return; }
+      if (s === this.saved[path]) return;
+      lsSet('vt:unsent:' + path, s); this.dirty[path] = true; this.pump(path);
+    },
+    async pump(path) {
+      if (this.busy[path]) return;
+      this.busy[path] = true;
+      try {
+        while (this.dirty[path]) {
+          this.dirty[path] = false;
+          var s = JSON.stringify(this.docs[path]);
+          if (s === this.saved[path]) { lsDel('vt:unsent:' + path); continue; }
+          try { await db.doc(path).set(JSON.parse(s)); this.saved[path] = s; if (JSON.stringify(this.docs[path]) === s) lsDel('vt:unsent:' + path); this.setFailed(false); }
+          catch (e) { this.dirty[path] = true; this.setFailed(true); this.retryLater(); break; }
+        }
+      } finally { this.busy[path] = false; }
+    },
+    setFailed(f) { if (this.failed !== f) { this.failed = f; setBanner(); } },
+    retryLater() { var me = this; if (this.timer) return; this.timer = setTimeout(function () { me.timer = null; Object.keys(me.dirty).forEach(function (p) { if (me.dirty[p]) me.pump(p); }); }, 20000); }
+  };
+
+  /* ---------- 材料 ---------- */
+  var INDEX = null, have = {}, secMap = {}, chMap = {}, secInfo = {}, cdocs = {}, cload = {}, qById = {};
+  async function fetchJson(u) { if (XSV) return XSV.fetchJson(u); var r = await fetch(u); if (!r.ok) throw new Error(u + ' ' + r.status); return r.json(); }
+  function buildMaps() {
+    INDEX.have.forEach(function (r) { for (var n = r[0]; n <= r[1]; n++) have[n] = 1; });
+    INDEX.sections.forEach(function (s) { secInfo[s.s] = s; for (var n = s.from; n <= s.to; n++) if (have[n]) secMap[n] = s.s; });
+    INDEX.chapters.forEach(function (c) { for (var n = c.from; n <= c.to; n++) if (have[n]) chMap[n] = c.ch; });
+  }
+  function secOf(n) { return secMap[n] || 0; }
+  function chOf(n) { return chMap[n] || 0; }
+  function chInfo(ch) { return INDEX.chapters.filter(function (c) { return c.ch === ch; })[0] || { ch: ch, title: '', field: '' }; }
+  async function ensureCh(ch) {
+    if (cdocs[ch]) return cdocs[ch];
+    if (!cload[ch]) cload[ch] = fetchJson('./data/c' + pad2(ch) + '.json').then(function (d) { cdocs[ch] = d; d.q.forEach(function (q) { qById[q.n] = q; }); return d; }).catch(function (e) { delete cload[ch]; throw e; });
+    return cload[ch];
+  }
+  async function ensureN(n) { await ensureCh(chOf(n)); return qById[n]; }
+  async function ensureAll() { await Promise.all(INDEX.chapters.map(function (c) { return ensureCh(c.ch); })); }
+  function secTitle(s) { var i = secInfo[s]; return i ? i.title : ''; }
+
+  /* ---------- 状態 ---------- */
+  var plan = L.normPlan(null), progress = null, marks = {}, daily = {};
+  var tab = 'today', S = null, Q = null, undoInfo = null, bk = { page: 'top', stack: [] }, lastTick = 0, statsNote = '';
+  function allRecs() { var m = {}, ch, k; for (ch in marks) for (k in marks[ch]) if (k.charAt(0) !== '_') m[k] = marks[ch][k]; return m; }
+  function getRec(n) { var d = marks[chOf(n)]; return d ? d[n] || null : null; }
+  function setRec(n, rec) {
+    var ch = chOf(n), d = marks[ch] || (marks[ch] = {});
+    if (rec == null) delete d[n]; else { rec.u = Date.now(); d[n] = rec; } // u = 最後に変えた時刻(XS 版との突き合わせ用)
+    Store.save('marks/c' + pad2(ch), d);
+  }
+  function saveProgress() { Store.save('progress/main', progress); }
+  function dailyDoc(t) { t = t || today(); return daily[t] || (daily[t] = { new: 0, rev: 0, ok: 0, minutes: 0, sec: 0, test: null, updated: '' }); }
+  function saveDaily(t) { t = t || today(); var d = dailyDoc(t); d.minutes = Math.round(d.sec / 6) / 10; d.updated = new Date().toISOString(); Store.save('daily/' + t, d); }
+  function newProgress() { return { v: 1, done: 0, pos: {}, seenCols: {}, startedAt: Date.now(), seeded: false, ahead: {}, day: null }; }
+
+  function updatePos() {
+    var recs = allRecs(), pp = L.pickPhase(today(), plan, function (n) { return !!recs[n]; }, have, {}), keys = Object.keys(recs);
+    progress.done = keys.length;
+    progress.pos = pp ? { n: pp.queue[0], phase: pp.idx } : {};
+  }
+  function ensureDay(force) {
+    var t = today();
+    if (!force && progress.day && progress.day.date === t) return;
+    var recs = allRecs(), solved = function (n) { return !!recs[n]; };
+    var pp = L.pickPhase(t, plan, solved, have, progress.ahead || {});
+    var nw = L.decideNew(t, plan, pp, secOf);
+    var fw = L.finWindow(t, plan.exams), finNums = [];
+    if (fw) { var pool = L.finPool(recs, t); finNums = pool.slice(0, L.finQuota(pool.length, fw.daysLeft)); }
+    var testNums = [];
+    if (L.dow(t) === plan.testDay && !L.isOff(t, plan) && Object.keys(recs).length >= 1) testNums = L.pickTest(recs, t, plan.testSize, Math.random);
+    progress.day = { date: t, nums: nw.nums, finNums: finNums, testNums: testNums, testDone: [], phase: pp ? pp.idx : -1, blocked: !!(pp && pp.blocked), over: !!nw.over, days: nw.days || 0 };
+    updatePos(); saveProgress();
+  }
+  function queueFor(kind) {
+    var t = today(), recs = allRecs(), d = progress.day;
+    if (kind === 'review') return L.dueReviews(recs, t);
+    if (kind === 'fin') return d.finNums.filter(function (n) { var r = recs[n]; return r && r.st === 'fin' && (!r.due || r.due <= t); });
+    if (kind === 'new') return d.nums.filter(function (n) { return !recs[n]; });
+    if (kind === 'test') return d.testNums.filter(function (n) { return d.testDone.indexOf(n) < 0; });
+    return [];
+  }
+  function nextAct() {
+    return L.nextAction({ dueNums: queueFor('review'), finNums: queueFor('fin'), newNums: queueFor('new'), testNums: queueFor('test') });
+  }
+
+  /* ---------- 本の印の表示 ---------- */
+  function rich(parent, s, onlink) {
+    L.parseMarkup(s).forEach(function (sg) {
+      var cls = (sg.b ? 'b ' : '') + (sg.r ? 'r ' : '') + (sg.u ? 'u' : '');
+      if (sg.t === 'link') {
+        var a = h('button', { class: 'lnk' + (cls ? ' ' + cls : ''), type: 'button', text: sg.label });
+        a.addEventListener('click', function (ev) { ev.stopPropagation(); (onlink || openLink)(sg); });
+        parent.appendChild(a);
+      } else if (cls.trim()) parent.appendChild(h('span', { class: cls.trim(), text: sg.s }));
+      else parent.appendChild(document.createTextNode(sg.s));
+    });
+    return parent;
+  }
+  function para(s, cls) { return rich(h('p', { class: cls || '' }), s); }
+  function lines(parent, s) { String(s).split('\n').forEach(function (ln) { if (ln.trim()) parent.appendChild(rich(h('p'), ln)); }); return parent; }
+  function markSpan(rec) { var r = L.lastRes(rec); return h('span', { class: 'mark ' + r, text: r === 'o' ? '○' : r === 't' ? '△' : r === 'x' ? '×' : '・' }); }
+  function typeLabel(q) { return { choice: '選ぶ', order: '並べる', fill: '書く', error: '誤りを選ぶ', other: '' }[q.type] || ''; }
+
+  /* ---------- 解説 ---------- */
+  function explainNode(q) {
+    var box = h('div', { class: 'exp' });
+    if (q.head) box.appendChild(rich(h('p', { class: 'head' }), q.head));
+    if (q.tag) box.appendChild(rich(h('p', { class: 'tag' }), '◆' + q.tag));
+    var notes = q.notes || [];
+    notes.filter(function (x) { return x.k === '選択肢'; }).forEach(function (x) { var p = h('p'); p.appendChild(h('span', { class: 'lbl', text: '選択肢' })); rich(p, x.t); box.appendChild(p); });
+    if (q.pt) { var pp = h('p'); pp.appendChild(h('span', { class: 'lbl', text: 'ポイント' })); rich(pp, q.pt); box.appendChild(pp); }
+    (q.sol || []).forEach(function (s) { var p = h('p'); p.appendChild(document.createTextNode('▶ ')); rich(p, s); box.appendChild(p); });
+    notes.filter(function (x) { return x.k !== '選択肢'; }).forEach(function (x) { var p = h('p'); p.appendChild(h('span', { class: 'lbl', text: x.k || '注' })); rich(p, x.t); box.appendChild(p); });
+    if (!box.firstChild) box.appendChild(h('p', { class: 'muted', text: '解説はありません。' }));
+    return box;
+  }
+  function ansText(q) {
+    if (q.type === 'choice') { var i = L.circNum(q.ans); return q.ans + (i >= 0 && q.ch && q.ch[i] ? ' ' + q.ch[i] : ''); }
+    return q.ans;
+  }
+  function trNode(q) {
+    var s = q.tr || q.ja;
+    return h('p', { class: 'tr' }, h('span', { class: 'pill', text: q.tr ? '和訳' : '和文' }), s || '(和訳なし)');
+  }
+  function headerNode(q, extra) {
+    var ci = chInfo(chOf(q.n));
+    var s = 'No.' + q.n + ' · ' + (ci.title ? ci.ch + '章 ' + ci.title : '') + ' · Section ' + q.sec + (secTitle(q.sec) ? ' ' + secTitle(q.sec) : '') + (q.lv ? ' · ' + q.lv : '') + (q.u ? ' · ' + q.u : '') + (typeLabel(q) ? ' · ' + typeLabel(q) : '');
+    return h('p', { class: 'meta', text: s + (extra || '') });
+  }
+  // 問題文(本の「問題」だけ。答えを書き込まない)
+  function questionNode(q, st) {
+    var wrap = h('div');
+    if (q.ja) wrap.appendChild(h('p', { class: 'ja', text: q.ja }));
+    if (q.type === 'error') {
+      var p = h('p', { class: 'errq' }), re = /([①-⑤])__(.+?)__/g, last = 0, m, q0 = q.q;
+      while ((m = re.exec(q0))) {
+        if (m.index > last) p.appendChild(document.createTextNode(q0.slice(last, m.index)));
+        (function (idx, label, word) {
+          var b = h('button', { class: 'ebtn', type: 'button', text: label + word, 'aria-pressed': String(st && st.sel === idx) });
+          if (st && st.stage === 'judged') { b.disabled = true; if (idx === L.circNum(q.ans)) b.className += ' right'; else if (st.sel === idx) b.className += ' wrong'; }
+          else b.addEventListener('click', function () { st.sel = idx; render(); });
+          p.appendChild(b);
+        })(L.CIRC.indexOf(m[1]), m[1], m[2]);
+        last = m.index + m[0].length;
+      }
+      if (last < q0.length) p.appendChild(document.createTextNode(q0.slice(last)));
+      wrap.appendChild(p);
+    } else wrap.appendChild(rich(h('p', { class: 'q' }), q.q, function (sg) { openLink(sg); }));
+    return wrap;
+  }
+
+  /* ---------- 画面の切り替え ---------- */
+  var NAV = [['today', 'きょう'], ['solve', '解く'], ['book', '本'], ['stats', '進み具合']];
+  function renderNav() {
+    clear(nav);
+    NAV.forEach(function (t) { nav.appendChild(h('button', { type: 'button', text: t[1], 'aria-current': tab === t[0] ? 'page' : false, onclick: function () { goTab(t[0]); } })); });
+  }
+  function goTab(t) {
+    tab = t;
+    if (t === 'solve' && !S) { var a = nextAct(); if (a.kind !== 'done') { startSession(a.kind); return; } }
+    render(); window.scrollTo(0, 0);
+  }
+  function render() {
+    if (!progress || !INDEX) return;
+    renderNav(); clear(main);
+    try {
+      var v = tab === 'today' ? todayView() : tab === 'solve' ? solveView() : tab === 'book' ? bookView() : statsView();
+      main.appendChild(v);
+      if (XSV) main.appendChild(h('p', { class: 'muted pad', text: '版 ' + (XSV.version || '') + ' ・ ' }, h('a', { href: '../', text: '入口へ' })));
+    } catch (e) { main.appendChild(h('p', { class: 'warn', text: '画面を作れませんでした:' + e.message })); console.error(e); }
+  }
+  function bar() { var b = h('div', { class: 'bar' }); for (var i = 0; i < arguments.length; i++) if (arguments[i]) b.appendChild(arguments[i]); return b; }
+
+  /* ---------- きょう ---------- */
+  var KIND_LABEL = { review: '解き直し', fin: '仕上げ', new: '新しい問題', test: '週末テスト' };
+  function todayView() {
+    ensureDay();
+    var t = today(), d = progress.day, v = h('div'), recs = allRecs(), na = nextAct();
+    v.appendChild(h('p', { class: 'brand', text: 'AXIS' }));
+    v.appendChild(h('p', { class: 'kicker', text: L.fmtMd(t) + '(' + '日月火水木金土'.charAt(L.dow(t)) + ')' + (L.isOff(t, plan) ? ' · 新しい問題を出さない日' : '') }));
+    var card = h('div', { class: 'card' });
+    var nq = queueFor('new'), nr = queueFor('review'), nf = queueFor('fin'), nt = queueFor('test');
+    if (na.kind === 'done') {
+      card.appendChild(h('p', { class: 'big', text: '今日の分は終わりました' }));
+      card.appendChild(h('p', { class: 'muted', text: d.blocked ? '次の期の問題は、期の始まりから出ます。' : '明日の解き直しまで休んで大丈夫です。' }));
+    } else {
+      card.appendChild(h('p', { class: 'kicker', text: '次にやること' }));
+      card.appendChild(h('p', { class: 'big', text: KIND_LABEL[na.kind] + ' ' + na.count + '問' }));
+      if (na.kind === 'new') {
+        var s0 = secOf(nq[0]);
+        card.appendChild(h('p', { class: 'muted', text: 'No.' + nq[0] + ' から · Section ' + s0 + ' ' + secTitle(s0) }));
+      }
+      card.appendChild(btn(S && S.kind === na.kind ? '続ける' : '始める', function () { startSession(na.kind); }));
+    }
+    v.appendChild(card);
+    if (d.blocked && progress.day.phase >= 0) {
+      var ph = plan.phases[d.phase], bc = h('div', { class: 'card' });
+      bc.appendChild(h('p', { text: '次の期(' + L.fmtMd(ph.start) + ' から)の新しい問題は、まだ出していません。' }));
+      bc.appendChild(btn('先に進む(前倒しで始める)', function () { progress.ahead = progress.ahead || {}; progress.ahead[d.phase] = true; ensureDay(true); render(); }, 'sec'));
+      v.appendChild(bc);
+    }
+    var est = L.estMinutes({ newChs: nq.map(chOf), review: nr.length, fin: nf.length, test: nt.length });
+    var facts = h('div', { class: 'facts' });
+    [[nr.length + nf.length, '解き直し'], [nq.length, '新しい問題'], [est, '見込み(分)']].forEach(function (f) { facts.appendChild(h('div', null, h('b', { text: String(f[0]) }), h('span', { text: f[1] }))); });
+    v.appendChild(facts);
+    if (nt.length && na.kind !== 'test') v.appendChild(h('p', { class: 'muted', text: '最後に週末テスト ' + nt.length + '問があります。' }));
+    // 今の期
+    var pp = L.pickPhase(t, plan, function (n) { return !!recs[n]; }, have, progress.ahead || {});
+    var pc = h('div', { class: 'card' });
+    if (pp) {
+      var ph2 = pp.phase, rest = pp.queue.length;
+      pc.appendChild(h('p', { class: 'kicker', text: '第' + (pp.idx + 1) + '期' + (ph2.optional ? '(余力)' : '') + (ph2.end ? ' · ' + L.fmtMd(ph2.end) + ' まで' : '') }));
+      pc.appendChild(h('p', { text: '残り ' + rest + '問' + (d.over && !ph2.optional ? '(期の終わりを過ぎています)' : '') }));
+      var rate = L.todayRate(lastDaily(7)) || nq.length || 0;
+      var fin = L.projectFinish(rest, rate, t, plan.offDays);
+      if (fin) pc.appendChild(h('p', { class: 'muted', text: 'この調子だと ' + L.fmtMd(fin) + ' に終わります。' + (ph2.end && fin > ph2.end && !ph2.optional ? '(期の終わりは ' + L.fmtMd(ph2.end) + ')' : '') }));
+    } else pc.appendChild(h('p', { text: '新しい問題はすべて解きました。' }));
+    v.appendChild(pc);
+    if (plan.note) v.appendChild(h('p', { class: 'warn', text: plan.note }));
+    return v;
+  }
+  function lastDaily(n) { var out = [], t = today(); for (var i = 0; i < n; i++) { var x = daily[L.addDays(t, -i)]; if (x) out.push(x); } return out; }
+
+  /* ---------- 解く ---------- */
+  async function startSession(kind, list) {
+    S = { kind: kind, list: list || null, pos: 0, summary: 0 }; Q = null; undoInfo = null; tab = 'solve';
+    await step(); window.scrollTo(0, 0);
+  }
+  function endSession() { var wasPractice = S && S.kind === 'practice'; S = null; Q = null; tab = wasPractice ? 'book' : 'today'; render(); window.scrollTo(0, 0); }
+  async function step() {
+    if (!S) return;
+    var n;
+    if (S.kind === 'practice') n = S.list[S.pos]; else { var l = queueFor(S.kind); n = l[0]; }
+    if (n == null) { endSession(); return; }
+    var q = await ensureN(n);
+    if (!q) { endSession(); return; }
+    Q = { n: n, q: q, stage: 'ask', sel: -1, picked: [], fills: [], shown: false, open: false, hint: '', prior: '' };
+    var r = getRec(n); if (r && S.kind !== 'new') Q.prior = r.memo || '';
+    if (S.kind === 'new' || S.kind === 'practice') {
+      var d = await ensureCh(chOf(n)), key;
+      var c = d.cols.filter(function (x) { return x.col === '確認' && x.sec === q.sec && !progress.seenCols[x.col + x.no]; })[0];
+      if (c && S.kind === 'new') { Q.stage = 'col'; Q.col = c; }
+    }
+    lastTick = Date.now(); render();
+  }
+  function judge(correct, conf, skipped) {
+    var q = Q.q, n = Q.n, t = today(), res = L.markOf(correct, conf);
+    Q.res = res; Q.correct = correct; Q.skipped = !!skipped; Q.stage = 'judged'; Q.open = res !== 'o';
+    if (S.kind !== 'practice') {
+      var prev = getRec(n), dd = dailyDoc(t);
+      undoInfo = { n: n, kind: S.kind, rec: copy(prev), daily: copy(dd), day: copy(progress.day), done: progress.done };
+      var rec;
+      if (S.kind === 'new') rec = L.newRec(res, t);
+      else if (S.kind === 'test') { rec = L.applyTest(prev, res, t); progress.day.testDone.push(n); }
+      else rec = L.applyReview(prev, res, t);
+      if (prev && S.kind !== 'new') { rec.memo = prev.memo || ''; rec.cause = prev.cause || ''; }
+      setRec(n, rec);
+      var dt = Math.min(Math.max((Date.now() - lastTick) / 1000, 0), 180); dd.sec = (dd.sec || 0) + dt;
+      if (S.kind === 'new') dd.new++; else if (S.kind === 'test') { dd.test = dd.test || { n: 0, ok: 0 }; dd.test.n++; if (correct) dd.test.ok++; } else dd.rev++;
+      if (correct) dd.ok++;
+      saveDaily(t); updatePos(); saveProgress();
+    }
+    render(); window.scrollTo(0, 0);
+  }
+  function undoJudge() {
+    if (!undoInfo) return;
+    var u = undoInfo; undoInfo = null;
+    setRec(u.n, u.rec);
+    daily[today()] = u.daily; saveDaily(today());
+    progress.day = u.day; updatePos(); saveProgress();
+    if (!S) S = { kind: u.kind, list: null, pos: 0, summary: 0 };
+    tab = 'solve';
+    step();
+  }
+  function answerFor(type) {
+    if (type === 'choice' || type === 'error') return Q.sel;
+    if (type === 'order') return Q.picked.map(function (i) { return Q.q.words[i]; });
+    if (type === 'fill') return Q.fills;
+    return null;
+  }
+  function hasAnswer() {
+    var q = Q.q;
+    if (q.type === 'choice' || q.type === 'error') return Q.sel >= 0;
+    if (q.type === 'order') return Q.picked.length >= Math.max(1, (q.words || []).length - 1);
+    if (q.type === 'fill') return Q.fills.some(function (x) { return String(x).trim(); });
+    return true;
+  }
+  function submit(conf) {
+    if (!hasAnswer()) { Q.hint = q_hint(); render(); return; }
+    judge(L.grade(Q.q, answerFor(Q.q.type)), conf);
+  }
+  function q_hint() { var t = Q.q.type; return t === 'order' ? '語を並べてから押してください。' : t === 'fill' ? '答えを入力してから押してください。' : '答えを選んでから押してください。'; }
+  function afterJudged() {
+    var q = Q.q;
+    if (S.kind === 'practice') { S.pos++; step(); return; }
+    // Section を終えた時のまとめ
+    var si = secInfo[q.sec];
+    if (S.kind === 'new' && si && q.n === si.to && !S.summarySeen) {
+      var d = cdocs[chOf(q.n)], cs = d ? d.cols.filter(function (c) { return c.sec === q.sec && c.col !== '確認' && c.col !== '用語'; }) : [];
+      if (cs.length) { Q.stage = 'summary'; Q.cols = cs; S.summarySeen = q.sec; render(); window.scrollTo(0, 0); return; }
+    }
+    S.summarySeen = 0; step();
+  }
+
+  function solveView() {
+    var v = h('div');
+    if (!S || !Q) {
+      v.appendChild(h('p', { class: 'brand', text: 'AXIS' }));
+      v.appendChild(h('p', { class: 'big', text: '今は解くものがありません' }));
+      v.appendChild(btn('きょうへ', function () { goTab('today'); }, 'sec'));
+      return v;
+    }
+    var q = Q.q;
+    v.appendChild(h('div', { class: 'topbtn' }, small('やめる', function () { endSession(); }), undoInfo && Q.stage === 'ask' ? small('前の判定を取り消す', undoJudge) : null));
+    if (Q.stage === 'col') return colScreen(v);
+    if (Q.stage === 'summary') return summaryScreen(v);
+    v.appendChild(h('p', { class: 'brand', text: (S.kind === 'practice' ? '練習(記録なし)' : KIND_LABEL[S.kind]) + ' · 残り ' + (S.kind === 'practice' ? S.list.length - S.pos : queueFor(S.kind).length + (Q.stage === 'judged' ? 0 : 0)) + '問' }));
+    v.appendChild(headerNode(q));
+    var judged = Q.stage === 'judged';
+    v.appendChild(questionNode(q, Q));
+    if (q.type === 'choice') {
+      var right = L.circNum(q.ans);
+      (q.ch || []).forEach(function (c, i) {
+        var b = h('button', { class: 'opt', type: 'button', text: L.CIRC.charAt(i) + ' ' + c, 'aria-pressed': String(Q.sel === i) });
+        if (judged) { b.disabled = true; if (i === right) b.className += ' right'; else if (i === Q.sel) b.className += ' wrong'; }
+        else b.addEventListener('click', function () { Q.sel = i; Q.hint = ''; render(); });
+        v.appendChild(b);
+      });
+    } else if (q.type === 'order') {
+      var pk = h('div', { class: 'picked' });
+      Q.picked.forEach(function (wi, k) { var b = h('button', { class: 'tile', type: 'button', text: q.words[wi] }); if (!judged) b.addEventListener('click', function () { Q.picked.splice(k, 1); render(); }); pk.appendChild(b); });
+      v.appendChild(pk);
+      var tl = h('div', { class: 'tiles' });
+      q.words.forEach(function (w, i) {
+        var used = Q.picked.indexOf(i) >= 0, b = h('button', { class: 'tile' + (used ? ' used' : ''), type: 'button', text: w });
+        if (!judged) b.addEventListener('click', function () { if (Q.picked.indexOf(i) < 0) { Q.picked.push(i); Q.hint = ''; render(); } });
+        tl.appendChild(b);
+      });
+      if (!judged) v.appendChild(tl);
+    } else if (q.type === 'fill') {
+      var nb = Math.max(1, L.blankCount(q.q.split('\n').slice(-1)[0]) || L.blankCount(q.q));
+      for (var i = 0; i < nb; i++) (function (i) {
+        var inp = h('input', { type: 'text', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', lang: 'en', 'aria-label': '空所 ' + (i + 1), value: Q.fills[i] || '' });
+        inp.value = Q.fills[i] || ''; if (judged) inp.disabled = true;
+        inp.addEventListener('input', function () { Q.fills[i] = inp.value; Q.hint = ''; });
+        v.appendChild(inp);
+      })(i);
+    } else if (q.type === 'other' && !judged) {
+      if (Q.shown) { v.appendChild(h('div', { class: 'ans' }, h('b', { text: '答え ' }), q.ans)); }
+    }
+    if (!judged) {
+      v.appendChild(h('p', { class: 'hint', text: Q.hint || '' }));
+      if (q.type === 'other') {
+        if (!Q.shown) { v.appendChild(btn('答えを見る', function () { Q.shown = true; render(); })); }
+        else v.appendChild(bar(btn('合っていた(自信あり)', function () { judge(true, true); }), btn('合っていた(あいまい)', function () { judge(true, false); }, 'sec'), btn('違った', function () { judge(false, false); }, 'sec')));
+      } else {
+        v.appendChild(h('div', { class: 'topbtn' }, small('わからない', function () { judge(false, false, true); })));
+        v.appendChild(bar(btn('自信あり', function () { submit(true); }), btn('あいまい', function () { submit(false); }, 'sec')));
+      }
+      return v;
+    }
+    /* 判定のあと */
+    var label = Q.res === 'o' ? '○ 正解(自信あり)' : Q.res === 't' ? '△ 正解(あいまい)' : '× ' + (Q.skipped ? 'わからない' : '不正解');
+    v.appendChild(h('p', { class: 'res ' + Q.res, text: label }));
+    if (q.type === 'order' || q.type === 'fill' || q.type === 'choice' || q.type === 'error') {
+      var mine = q.type === 'order' ? Q.picked.map(function (i) { return q.words[i]; }).join(' ') : q.type === 'fill' ? Q.fills.filter(Boolean).join(' ') : Q.sel >= 0 ? L.CIRC.charAt(Q.sel) : '';
+      if (!Q.correct && mine && !Q.skipped) v.appendChild(h('p', { class: 'muted', text: 'あなたの答え:' + mine }));
+    }
+    var an = h('div', { class: 'ans' }); an.appendChild(h('b', { text: '正解 ' })); an.appendChild(document.createTextNode(ansText(q)));
+    v.appendChild(an);
+    v.appendChild(trNode(q));
+    if (q.type === 'order' && q.ja && q.tr) v.appendChild(h('p', { class: 'muted', text: q.ja }));
+    var rec = getRec(Q.n);
+    if (S.kind !== 'new' && S.kind !== 'practice' && Q.prior) v.appendChild(h('p', { class: 'warn', text: '前に書いた決め手:' + Q.prior }));
+    if (Q.res !== 'o' && S.kind !== 'practice') {
+      var memo = h('input', { type: 'text', placeholder: '決め手(例:「○○があるから→××」)', 'aria-label': '決め手', value: rec ? rec.memo || '' : '' });
+      memo.value = rec && rec.memo ? rec.memo : '';
+      memo.addEventListener('change', function () { var r = getRec(Q.n); if (r) { r.memo = memo.value; setRec(Q.n, r); } });
+      v.appendChild(memo);
+      if (Q.res === 'x') {
+        var chips = h('div', { class: 'chips' });
+        ['知らなかった', '当てはめ損ねた', '読み落とし'].forEach(function (c) {
+          chips.appendChild(small(c, function () { var r = getRec(Q.n); if (r) { r.cause = r.cause === c ? '' : c; setRec(Q.n, r); } render(); }, rec && rec.cause === c));
+        });
+        v.appendChild(chips);
+      }
+    }
+    if (Q.open) v.appendChild(explainNode(q)); else v.appendChild(btn('解説を見る', function () { Q.open = true; render(); }, 'sec'));
+    var bts = [btn('次へ', afterJudged)];
+    if (undoInfo && S.kind !== 'practice') bts.push(btn('判定を取り消す', undoJudge, 'sec'));
+    v.appendChild(bar.apply(null, bts));
+    return v;
+  }
+  function colScreen(v) {
+    var c = Q.col;
+    v.appendChild(h('p', { class: 'brand', text: 'まずは確認' }));
+    v.appendChild(h('h1', { text: '確認 ' + c.no + ' ' + c.title }));
+    v.appendChild(colBody(c));
+    v.appendChild(bar(btn('読んだ', function () { progress.seenCols[c.col + c.no] = 1; saveProgress(); Q.stage = 'ask'; lastTick = Date.now(); render(); window.scrollTo(0, 0); })));
+    return v;
+  }
+  function summaryScreen(v) {
+    v.appendChild(h('p', { class: 'brand', text: 'この Section のまとめ' }));
+    v.appendChild(h('h1', { text: 'Section ' + Q.q.sec + ' ' + secTitle(Q.q.sec) }));
+    Q.cols.forEach(function (c) { v.appendChild(h('h2', { text: c.col + ' ' + c.no + ' ' + c.title })); v.appendChild(colBody(c)); });
+    v.appendChild(bar(btn('次へ', function () { S.summarySeen = 0; step(); }), null));
+    return v;
+  }
+  function colBody(c) {
+    var w = h('div');
+    if (c.body) { var p = h('p', { class: 'colbody' }); rich(p, c.body); w.appendChild(p); }
+    (c.tb && c.tb.length ? [c.tb] : []).forEach(function (tb) {
+      var t = h('table');
+      tb.forEach(function (row, ri) { var tr = h('tr'); row.forEach(function (cell) { var td = h(ri === 0 ? 'th' : 'td'); rich(td, cell); tr.appendChild(td); }); t.appendChild(tr); });
+      w.appendChild(h('div', { class: 'tbl' }, t));
+    });
+    if (c.fig) w.appendChild(h('p', { class: 'muted', text: '(図は本を見てください)' }));
+    return w;
+  }
+
+  /* ---------- 本 ---------- */
+  function bkGo(st, push) { if (push !== false) bk.stack.push(copy({ page: bk.page, ch: bk.ch, sec: bk.sec, n: bk.n, col: bk.col, kind: bk.kind })); var keep = bk.stack; bk = st; bk.stack = keep; tab = 'book'; render(); window.scrollTo(0, 0); }
+  function bkBack() { var p = bk.stack.pop(); if (!p) p = { page: 'top' }; var keep = bk.stack; bk = p; bk.stack = keep; render(); window.scrollTo(0, 0); }
+  async function openLink(sg) {
+    if (sg.kind === 'q') { await ensureN(sg.id); if (!qById[sg.id]) { statsNote = 'No.' + sg.id + ' はまだ本のデータにありません。'; return; } bkGo({ page: 'q', n: sg.id }); }
+    else if (sg.kind === 'S') { var si = secInfo[sg.id]; if (si) { await ensureCh(si.ch); bkGo({ page: 'sec', ch: si.ch, sec: sg.id }); } }
+    else {
+      await ensureAll();
+      var m = /^(確認|理解|整理|RW|用語)\s*0*(\d+)$/.exec(sg.id), found = null;
+      if (m) INDEX.chapters.forEach(function (c) { (cdocs[c.ch].cols || []).forEach(function (x) { if (x.col === m[1] && x.no === +m[2]) found = x; }); });
+      if (found) bkGo({ page: 'col', col: found });
+    }
+  }
+  function bookView() {
+    var v = h('div');
+    v.appendChild(h('p', { class: 'brand', text: 'AXIS · 本' }));
+    if (bk.page !== 'top') v.appendChild(h('div', { class: 'topbtn' }, small('もどる', bkBack), small('本のはじめへ', function () { bk.stack = []; bk = { page: 'top', stack: [] }; render(); })));
+    var recs = allRecs();
+    if (bk.page === 'top') return bookTop(v, recs);
+    if (bk.page === 'ch') return bookChapter(v, recs);
+    if (bk.page === 'sec') return bookSection(v, recs);
+    if (bk.page === 'q') return bookQuestion(v, recs);
+    if (bk.page === 'cols') return bookCols(v);
+    if (bk.page === 'col') { v.appendChild(h('h1', { text: bk.col.col + ' ' + bk.col.no + ' ' + bk.col.title })); v.appendChild(colBody(bk.col)); return v; }
+    return v;
+  }
+  function bookTop(v, recs) {
+    var jump = h('input', { type: 'text', inputmode: 'numeric', placeholder: '番号で飛ぶ(1〜1596)', 'aria-label': '問題番号' });
+    var go = small('飛ぶ', async function () { var n = parseInt(jump.value, 10); if (!n || !have[n]) { statsNote = 'その番号はまだデータにありません'; msg.textContent = statsNote; return; } await ensureN(n); bkGo({ page: 'q', n: n }); });
+    var msg = h('p', { class: 'hint', text: statsNote }); statsNote = '';
+    v.appendChild(h('div', { class: 'card' }, jump, go, msg));
+    v.appendChild(btn('コラムの一覧', function () { ensureAll().then(function () { bkGo({ page: 'cols', kind: '確認' }); }); }, 'sec'));
+    v.appendChild(h('h2', { text: '章' }));
+    INDEX.chapters.forEach(function (c) {
+      var st = L.chapterStat(c, recs, have);
+      v.appendChild(h('button', { class: 'row', type: 'button', onclick: function () { ensureCh(c.ch).then(function () { bkGo({ page: 'ch', ch: c.ch }); }); } },
+        h('span', { class: 'grow', text: c.ch + '章 ' + (c.title || '') }), h('span', { class: 'muted', text: st.solved + '/' + st.total })));
+    });
+    if (!INDEX.chapters.length) v.appendChild(h('p', { class: 'muted', text: '問題データがまだありません。' }));
+    return v;
+  }
+  function bookChapter(v, recs) {
+    var d = cdocs[bk.ch], c = chInfo(bk.ch);
+    v.appendChild(h('h1', { text: c.ch + '章 ' + (c.title || '') }));
+    d.sections.forEach(function (s) {
+      var qs = d.q.filter(function (q) { return q.sec === s.s; });
+      if (!qs.length) return;
+      var solved = qs.filter(function (q) { return recs[q.n]; }).length;
+      v.appendChild(h('button', { class: 'row', type: 'button', onclick: function () { bkGo({ page: 'sec', ch: bk.ch, sec: s.s }); } },
+        h('span', { class: 'grow', text: 'Section ' + s.s + ' ' + s.title }), h('span', { class: 'muted', text: solved + '/' + qs.length })));
+    });
+    return v;
+  }
+  function bookSection(v, recs) {
+    var d = cdocs[bk.ch], s = d.sections.filter(function (x) { return x.s === bk.sec; })[0] || { s: bk.sec, title: '', intro: '' };
+    v.appendChild(h('h1', { text: 'Section ' + s.s + ' ' + s.title }));
+    if (s.intro) v.appendChild(rich(h('p', { class: 'muted' }), s.intro));
+    d.cols.filter(function (c) { return c.sec === bk.sec; }).forEach(function (c) {
+      v.appendChild(h('button', { class: 'row', type: 'button', onclick: function () { bkGo({ page: 'col', col: c }); } }, h('span', { class: 'pill', text: c.col }), h('span', { class: 'grow', text: c.title })));
+    });
+    d.q.filter(function (q) { return q.sec === bk.sec; }).forEach(function (q) {
+      v.appendChild(h('button', { class: 'row', type: 'button', onclick: function () { bkGo({ page: 'q', n: q.n }); } }, markSpan(recs[q.n]), h('span', { text: String(q.n) }), h('span', { class: 'grow', text: q.q.replace(/__/g, '').replace(/\n/g, ' ') })));
+    });
+    return v;
+  }
+  function bookQuestion(v, recs) {
+    var q = qById[bk.n];
+    if (!q) { v.appendChild(h('p', { class: 'muted', text: '読み込み中…' })); ensureN(bk.n).then(render); return v; }
+    v.appendChild(headerNode(q, recs[q.n] ? ' · ' + L.lastRes(recs[q.n]).replace('o', '○').replace('t', '△').replace('x', '×') : ''));
+    var qq = copy(q); qq.sel = -1;
+    v.appendChild(questionNode(q, { stage: 'view', sel: -1 }));
+    if (q.type === 'choice') (q.ch || []).forEach(function (c, i) { v.appendChild(h('p', { class: 'opt', style: 'cursor:default', text: L.CIRC.charAt(i) + ' ' + c })); });
+    if (q.type === 'order') v.appendChild(h('p', { class: 'muted', text: '語:' + q.words.join(' / ') }));
+    var an = h('div', { class: 'ans' }); an.appendChild(h('b', { text: '正解 ' })); an.appendChild(document.createTextNode(ansText(q))); v.appendChild(an);
+    v.appendChild(trNode(q));
+    v.appendChild(explainNode(q));
+    v.appendChild(h('div', { class: 'topbtn' }, have[q.n - 1] ? small('◀ ' + (q.n - 1), function () { ensureN(q.n - 1).then(function () { bkGo({ page: 'q', n: q.n - 1 }, false); }); }) : null, have[q.n + 1] ? small(String(q.n + 1) + ' ▶', function () { ensureN(q.n + 1).then(function () { bkGo({ page: 'q', n: q.n + 1 }, false); }); }) : null));
+    v.appendChild(btn('練習で解く(記録は変わりません)', function () { startSession('practice', [q.n]); }, 'sec'));
+    return v;
+  }
+  function bookCols(v) {
+    v.appendChild(h('h1', { text: 'コラム' }));
+    var kinds = ['確認', '理解', '整理', 'RW', '用語'], tb = h('div', { class: 'chips' });
+    kinds.forEach(function (k) { tb.appendChild(small(k, function () { bk.kind = k; render(); }, bk.kind === k)); });
+    v.appendChild(tb);
+    var list = [];
+    INDEX.chapters.forEach(function (c) { (cdocs[c.ch].cols || []).forEach(function (x) { if (x.col === bk.kind) list.push(x); }); });
+    list.sort(function (a, b) { return a.no - b.no; });
+    list.forEach(function (c) { v.appendChild(h('button', { class: 'row', type: 'button', onclick: function () { bkGo({ page: 'col', col: c }); } }, h('span', { class: 'muted', text: String(c.no) }), h('span', { class: 'grow', text: c.title }))); });
+    if (!list.length) v.appendChild(h('p', { class: 'muted', text: 'まだありません。' }));
+    return v;
+  }
+
+  /* ---------- 進み具合 ---------- */
+  function bar10(frac) { return h('div', { class: 'progress' }, h('i', { style: 'width:' + Math.round(Math.max(0, Math.min(1, frac)) * 100) + '%' })); }
+  function statsView() {
+    var v = h('div'), recs = allRecs(), t = today();
+    v.appendChild(h('p', { class: 'brand', text: 'AXIS · 進み具合' }));
+    var ks = Object.keys(recs), d1 = 0, d7 = 0, fin = 0, due = L.dueReviews(recs, t).length;
+    ks.forEach(function (k) { var s = recs[k].st; if (s === 'd1') d1++; else if (s === 'd7') d7++; else if (s === 'fin') fin++; });
+    var facts = h('div', { class: 'facts' });
+    [[due, '今日の解き直し'], [d1 + d7, '解き直し待ち'], [fin, '仕上げ']].forEach(function (f) { facts.appendChild(h('div', null, h('b', { text: String(f[0]) }), h('span', { text: f[1] }))); });
+    v.appendChild(facts);
+    v.appendChild(h('h2', { text: '章ごと(○ △ ×)' }));
+    var tb = h('table', { class: 't' });
+    INDEX.chapters.forEach(function (c) {
+      var st = L.chapterStat(c, recs, have);
+      tb.appendChild(h('tr', null, h('td', { text: c.ch + '章 ' + (c.title || '') }), h('td', { text: '○' + st.o + ' △' + st.t + ' ×' + st.x }), h('td', { text: st.finished ? '終了' : st.solved + '/' + st.total })));
+    });
+    v.appendChild(tb);
+    v.appendChild(h('p', { class: 'muted', text: '「終了」の章は、Anki のタグ(章::NN)を入れる目安です。' }));
+    v.appendChild(h('h2', { text: '期ごとの進み' }));
+    plan.phases.forEach(function (ph, i) {
+      var tot = 0, got = 0;
+      ph.ranges.forEach(function (r) { for (var n = r[0]; n <= r[1]; n++) if (have[n]) { tot++; if (recs[n]) got++; } });
+      v.appendChild(h('p', { text: '第' + (i + 1) + '期' + (ph.optional ? '(余力)' : '') + ' ' + (ph.start ? L.fmtMd(ph.start) : '') + '〜' + (ph.end ? L.fmtMd(ph.end) : '') + ' · ' + got + '/' + tot }));
+      v.appendChild(bar10(tot ? got / tot : 0));
+    });
+    v.appendChild(h('h2', { text: '日ごと(直近14日)' }));
+    var dt = h('table', { class: 't' }); dt.appendChild(h('tr', null, h('th', { text: '日' }), h('th', { text: '新' }), h('th', { text: '解き直し' }), h('th', { text: '分' })));
+    var any = false;
+    for (var i = 0; i < 14; i++) { var day = L.addDays(t, -i), x = daily[day]; if (!x) continue; any = true; dt.appendChild(h('tr', null, h('td', { text: L.fmtMd(day) }), h('td', { text: String(x.new) }), h('td', { text: String(x.rev) }), h('td', { text: String(x.minutes) }))); }
+    v.appendChild(any ? dt : h('p', { class: 'muted', text: 'まだ記録がありません。' }));
+    v.appendChild(h('h2', { text: '週末テスト' }));
+    var tests = [];
+    for (var j = 0; j < 60; j++) { var dd2 = L.addDays(t, -j), y = daily[dd2]; if (y && y.test) tests.push(L.fmtMd(dd2) + ':' + y.test.ok + '/' + y.test.n); }
+    v.appendChild(h('p', { text: tests.length ? tests.join('  ') : 'まだ受けていません。' }));
+    return v;
+  }
+
+  /* ---------- 起動 ---------- */
+  async function boot() {
+    try {
+      if (XSV) {
+        await XSV.boot(); // 鍵が無い時は入口へ移る/版が違う時は読み直す。初回に記録を受け取れなければ止める
+        db = XSV.db; XSV.onStatus(setBanner);
+      } else if (window.claude) {
+        try { db = await Promise.race([claude.use('db'), new Promise(function (res) { setTimeout(function () { res(null); }, 25000); })]); } catch (e) { db = null; }
+        if (!db) throw new Error('保存先につながりませんでした。電波を確かめて、もう一度押してください。');
+      }
+      usingLocal = !db; setBanner();
+      INDEX = await fetchJson('./data/index.json'); buildMaps();
+      var p = await Store.load('plan/current'); if (p) plan = L.normPlan(p);
+      progress = await Store.load('progress/main'); if (!progress) progress = newProgress();
+      progress.ahead = progress.ahead || {}; progress.seenCols = progress.seenCols || {};
+      await Promise.all(INDEX.chapters.map(async function (c) { marks[c.ch] = (await Store.load('marks/c' + pad2(c.ch))) || {}; }));
+      var t = today(), i;
+      await Promise.all(Array.apply(null, Array(15)).map(async function (_, k) { var dd = L.addDays(t, -k), x = await Store.load('daily/' + dd); if (x) daily[dd] = x; }));
+      if (!XSV && !progress.seeded && !Object.keys(allRecs()).length) { // XS 版は seed を動かさない(最初の記録は PC のそろえで入る)
+        var sd = await fetchJson('./data/seed.json'), recs = L.makeSeed(sd, t);
+        Object.keys(recs).forEach(function (n) { var ch = chOf(+n); if (ch) { (marks[ch] || (marks[ch] = {}))[n] = recs[n]; } });
+        Object.keys(marks).forEach(function (ch) { Store.save('marks/c' + pad2(+ch), marks[ch]); });
+        progress.seeded = true;
+      }
+      ensureDay(); saveProgress();
+      if (db) {
+        try { db.doc('plan/current').onSnapshot(function (s) { if (s && s.exists) { plan = L.normPlan(s.data()); if (!S && document.activeElement && document.activeElement.tagName !== 'INPUT') render(); } }); } catch (e) { /* 同期なしでも動く */ }
+      }
+      render();
+    } catch (e) {
+      clear(main); main.appendChild(h('p', { class: 'warn', text: '読み込めませんでした:' + e.message })); main.appendChild(btn('もう一度', function () { location.reload(); }));
+      console.error(e);
+    }
+  }
+  window.__v = { get progress() { return progress; }, get plan() { return plan; }, get S() { return S; }, get Q() { return Q; }, render: render, L: L, allRecs: allRecs, today: today };
+  boot();
+})();
+
+</script>
+</body>
+</html>
