@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"f5e2c1a80bb3"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"113c1af81cb0"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -511,6 +511,7 @@ ruby rt{font-size:.55em;line-height:1;font-weight:400;color:var(--sub)}
 .kh{display:block;font-size:12px;font-weight:400;opacity:.8;line-height:1.1;font-family:system-ui,sans-serif}
 .undo{margin:4px 0}
 .blk{display:inline-block;color:var(--red);font-weight:700;margin:0 .1em}
+.known{color:var(--ok);font-weight:700}
 .crow{display:flex;align-items:center;gap:8px;margin:6px 0}
 .crow .clab{flex:0 0 6.6em;display:flex;flex-direction:column;align-items:flex-end;line-height:1.3}
 .crow .kind{font-size:12px;color:var(--sub);text-align:right}
@@ -1215,7 +1216,7 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
     sel.forEach(function (c) {
       if (c.s > pos) { parts.push({ t: model.slice(pos, c.s) }); text += model.slice(pos, c.s); }
       if (!num[c.ti]) { var t = terms[c.ti]; blanks.push({ n: blanks.length + 1, ti: c.ti, w: t.w, r: t.r || '', alt: t.alt || [], must: !!t.must, kind: t.kind || '' }); num[c.ti] = blanks.length; }
-      parts.push({ n: num[c.ti] }); text += '【' + num[c.ti] + '】'; pos = c.e;
+      parts.push({ n: num[c.ti], s: model.slice(c.s, c.e) }); text += '【' + num[c.ti] + '】'; pos = c.e;
     });
     if (pos < model.length) { parts.push({ t: model.slice(pos) }); text += model.slice(pos); }
     terms.forEach(function (t, ti) {
@@ -1259,7 +1260,7 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
     });
     cz.blanks.forEach(function (b, i) { var g = gs[i]; items.push({ n: b.n, w: b.w, input: (inputs && inputs[i]) || '', g: g, must: b.must }); sum += g; });
     var n = items.length, rate = n ? sum / n : 1;
-    return { items: items, sum: sum, n: n, rate: rate, score: Math.round(rate * 100), miss: items.filter(function (x) { return x.g < 1; }).map(function (x) { return x.w; }) };
+    return { items: items, sum: sum, n: n, rate: rate, score: Math.round(rate * 100), miss: items.filter(function (x) { return x.g < 1; }).map(function (x) { return x.w; }), missN: items.filter(function (x) { return x.g < 1; }).map(function (x) { return x.n; }) };
   };
   L.clozePass = function (rate) { return rate >= CLOZE_PASS - 1e-9; };
   // 並べ替え:0..n-1 のばらばらな並び(n>=2 のとき、正しい並びのままにはしない)
@@ -1286,6 +1287,43 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
   // hakushi/<id> の tries に足す記録
   L.lightRecord = function (res, o) {
     return { at: o.at, date: o.date, kind: 'light', cloze: Math.round(res.cloze.rate * 1000) / 1000, order: res.order.allOk, miss: res.cloze.miss, score: res.cloze.score, pass: res.pass, stage: o.stage, secs: o.secs, pending: false };
+  };
+  /* 解き直し:穴埋めが8割に届かなかった次の回は、間違えた空欄だけ */
+  // 直近の軽い形の試行(並べ替えだけの回は除く)が、不合格で穴埋め8割未満ならそれを返す。写し(progress)は cloze が無いので score で見る
+  L.redoPrev = function (tries) {
+    var list = (tries || []).filter(function (t) { return t && t.kind === 'light' && t.stageNo !== 2 && !t.free && !t.pending; }), t = list[list.length - 1];
+    if (!t || t.pass) return null;
+    var c = typeof t.cloze === 'number' ? t.cloze : (typeof t.score === 'number' ? t.score / 100 : null);
+    return c === null || L.clozePass(c) ? null : t;
+  };
+  // 解き直す空欄の番号。missN が今の空欄と合わない・無い(古い記録)時は miss の語で探す(同じ語の空欄が複数あれば全部)
+  L.redoBlanks = function (cz, rec) {
+    var miss = (rec && rec.miss) || [], ns = rec && rec.missN;
+    if (Array.isArray(ns) && ns.length === miss.length && ns.every(function (n, i) { return cz.blanks.some(function (b) { return b.n === n && b.w === miss[i]; }); })) return ns.slice();
+    return cz.blanks.filter(function (b) { return miss.indexOf(b.w) >= 0; }).map(function (b) { return b.n; });
+  };
+  // 解き直しが要る時は {ns: 空欄の番号, orderOk: 前回の並べ替えが全部正しい}。要らなければ null
+  L.redoPlan = function (cz, tries) {
+    var prev = L.redoPrev(tries); if (!prev) return null;
+    var ns = L.redoBlanks(cz, prev);
+    return ns.length ? { ns: ns, orderOk: prev.order === true } : null;
+  };
+  // inputs は cz.blanks と同じ並び。前回言えた空欄は1点。入れ替え正解は、今回解く空欄どうしだけ。items・miss は今回の空欄だけ
+  L.redoGrade = function (cz, ns, inputs, stage) {
+    var blanks = [], ins = [];
+    cz.blanks.forEach(function (b, i) { if (ns.indexOf(b.n) >= 0) { blanks.push(b); ins.push((inputs && inputs[i]) || ''); } });
+    var g = L.clozeGrade({ blanks: blanks }, ins, stage), n = cz.blanks.length;
+    g.sum += n - blanks.length; g.n = n; g.rate = n ? g.sum / n : 1; g.score = Math.round(g.rate * 100);
+    return g;
+  };
+  // redo は L.redoPlan の結果。前回の並べ替えが全部正しければ、その結果を使う
+  L.redoResult = function (cz, redo, inputs, groups, picks, stage) {
+    var c = L.redoGrade(cz, redo.ns, inputs, stage);
+    var o = redo.orderOk ? { groups: [], okCount: (groups || []).length, allOk: true, reused: true } : L.orderEval(groups, picks);
+    return { cloze: c, order: o, pass: L.lightPass(c.rate, o.allOk), redo: true };
+  };
+  L.redoRecord = function (res, o) {
+    var r = L.lightRecord(res, o); r.stageNo = 1; r.redo = true; r.missN = res.cloze.missN; return r;
   };
   // progress.hakushi[id].tries に写す形(本文などは入れない)
   L.mirrorTry = function (t) {
@@ -2400,11 +2438,17 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
   }
 
   /* ---------- 1周目の白紙(軽い形):例文を読む → 穴埋め → 並べ替え ---------- */
-  function startLight() {
+  async function startLight() {
+    var hv = hview; if (hv.starting) return;
+    hv.starting = true;
+    var d = await loadHak(hv.id); // 解き直す空欄は、記録の本体(miss)から決める
+    hv.starting = false;
+    if (hview !== hv || tab !== 'hakushi') return;
     var topic = topicById(hview.id), cz = L.clozeBuild(topic), groups = topic.order || [];
     var st0 = L.lightStages(((progress.hakushi || {})[topic.id] || {}).tries); // 段1に受かっていて段2が未なら、並べ替えだけ
     hview.only2 = L.lightPlan(st0) === 'order' && groups.length > 0; hview.showModel = false; hview.cont = !lightOn(); // cont: 2周目以降は段2まで受かったら、同じ回で続けて全文へ
-    hview.free = false; hview.mode = hview.only2 ? 'order' : 'read'; hview.notice = ''; hview.cz = cz; hview.lin = cz.blanks.map(function () { return ''; });
+    hview.redo = hview.only2 ? null : L.redoPlan(cz, d.tries); hview.orderWarn = false;
+    hview.free = false; hview.mode = hview.only2 ? 'order' : hview.redo ? 'cloze' : 'read'; hview.notice = ''; hview.cz = cz; hview.lin = cz.blanks.map(function () { return ''; });
     hview.groups = groups; hview.ord = groups.map(function (g) { return L.orderShuffle(g.length); }); hview.picks = groups.map(function () { return []; });
     hview.started = Date.now(); render();
   }
@@ -2412,7 +2456,7 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
     var seq = ['read', 'cloze', 'order'], i = seq.indexOf(from) + 1;
     for (; i < seq.length; i++) {
       if (seq[i] === 'cloze' && !hview.cz.blanks.length) continue;
-      if (seq[i] === 'order' && !hview.groups.length) continue;
+      if (seq[i] === 'order' && (!hview.groups.length || (hview.redo && hview.redo.orderOk))) continue;
       hview.mode = seq[i]; render(); window.scrollTo(0, 0); return;
     }
     submitLight();
@@ -2422,7 +2466,8 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
     hv.mode = 'grading'; render();
     var res, rec, rd = hv.round || null;
     if (hv.only2) { var oe = L.orderEval(hv.groups, hv.picks); res = { cloze: null, order: oe, pass: oe.allOk, only2: true }; rec = L.lightRecordOrder(oe, { at: new Date().toISOString(), date: t, stage: stg, secs: secs }); }
-    else { res = L.lightResult(hv.cz, hv.lin, hv.groups, hv.picks, stg); rec = L.lightRecord(res, { at: new Date().toISOString(), date: t, stage: stg, secs: secs }); }
+    else if (hv.redo) { res = L.redoResult(hv.cz, hv.redo, hv.lin, hv.groups, hv.picks, stg); rec = L.redoRecord(res, { at: new Date().toISOString(), date: t, stage: stg, secs: secs }); }
+    else { res = L.lightResult(hv.cz, hv.lin, hv.groups, hv.picks, stg); rec = L.lightRecord(res, { at: new Date().toISOString(), date: t, stage: stg, secs: secs }); rec.missN = res.cloze.missN; }
     if (rd) rec.rd = rd; // 2周目以降の区切りの白紙で通した段(1周目の記録とは分けて数える)
     var d = await loadHak(topic.id);
     d.tries.push(rec);
@@ -2447,20 +2492,23 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
       root.appendChild(h('p', { class: 'muted', text: '読んだら次へ。次へ進むと、この例文は見られません。' }));
       root.appendChild(h('div', { class: 'bar' }, btn('読んだ', function () { lightNext('read'); })));
     } else if (hv.mode === 'cloze') {
-      root.appendChild(h('p', { class: 'kicker', text: '2/3 穴埋め(' + hv.cz.blanks.length + '個)' }));
+      var ask = function (n) { return !hv.redo || hv.redo.ns.indexOf(n) >= 0; }, toOrder = hv.groups.length && !(hv.redo && hv.redo.orderOk);
+      root.appendChild(h('p', { class: 'kicker', text: '2/3 穴埋め(' + (hv.redo ? '間違えた' + hv.redo.ns.length + 'か所だけ' : hv.cz.blanks.length + '個') + ')' }));
+      if (hv.redo) root.appendChild(h('p', { class: 'note', text: '前回言えた所は、色のついた字で入れてあります。' + (hv.redo.orderOk && hv.groups.length ? '並べ替えは前回全部正しかったので、出しません。' : '') }));
       var para = h('div', { class: 'model' });
-      hv.cz.parts.forEach(function (x) { if (x.n) para.appendChild(h('span', { class: 'blk', text: '【' + x.n + '】' })); else para.appendChild(document.createTextNode(x.t)); });
+      hv.cz.parts.forEach(function (x) { if (x.n) para.appendChild(ask(x.n) ? h('span', { class: 'blk', text: '【' + x.n + '】' }) : h('span', { class: 'known', text: x.s })); else para.appendChild(document.createTextNode(x.t)); });
       root.appendChild(para);
       root.appendChild(h('p', { class: 'note', text: '字数どおりに、略さず書きます(人名はフルネーム)。「AとB」「A、B」のように並んだ空欄は、順番が入れ替わっても正解です。' }));
       var ins = [];
       hv.cz.blanks.forEach(function (b, i) {
-        var inp = h('input', { type: 'text', 'aria-label': '空欄 ' + b.n + ' の答え', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', value: hv.lin[i] || '' });
+        if (!ask(b.n)) return;
+        var k = ins.length, inp = h('input', { type: 'text', 'aria-label': '空欄 ' + b.n + ' の答え', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', value: hv.lin[i] || '' });
         noPaste(inp); ins.push(inp);
         inp.addEventListener('input', function () { hv.lin[i] = inp.value; });
-        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (ins[i + 1]) ins[i + 1].focus(); else inp.blur(); } });
+        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (ins[k + 1]) ins[k + 1].focus(); else inp.blur(); } });
         root.appendChild(h('div', { class: 'crow' }, h('span', { class: 'clab' }, h('span', { class: 'blk', text: '【' + b.n + '】' + (b.len ? b.len + '字' : '') }), L.kindLabel(b.kind) ? h('span', { class: 'kind', text: L.kindLabel(b.kind) }) : null), inp));
       });
-      root.appendChild(h('div', { class: 'bar' }, btn(hv.groups.length ? '穴埋めを終えて、並べ替えへ' : '提出する', function () { lightNext('cloze'); })));
+      root.appendChild(h('div', { class: 'bar' }, btn(toOrder ? '穴埋めを終えて、並べ替えへ' : '提出する', function () { lightNext('cloze'); })));
     } else if (hv.mode === 'order') {
       root.appendChild(h('p', { class: 'kicker', text: hv.only2 ? '段2 並べ替えだけ(古い順にタップ)' : '3/3 並べ替え(古い順にタップ)' }));
       if (hv.only2) {
@@ -2478,14 +2526,15 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
         var row = h('div', { class: 'jrow' });
         hv.ord[gi].forEach(function (ix) {
           if (pk.indexOf(ix) >= 0) return;
-          row.appendChild(h('button', { class: 'small', type: 'button', text: g[ix], onclick: function () { pk.push(ix); render(); } }));
+          row.appendChild(h('button', { class: 'small', type: 'button', text: g[ix], onclick: function () { pk.push(ix); hv.orderWarn = false; render(); } }));
         });
         box.appendChild(row);
-        if (pk.length) box.appendChild(h('p', {}, small('この組をやり直す', function () { hv.picks[gi] = []; render(); })));
+        if (pk.length) box.appendChild(h('p', {}, small('この組をやり直す', function () { hv.picks[gi] = []; hv.orderWarn = false; render(); })));
         root.appendChild(box);
         if (pk.length < g.length) all = false;
       });
-      var go = btn('確定する', submitLight); if (!all) go.disabled = true;
+      if (!all && hv.orderWarn) root.appendChild(h('p', { class: 'warn', role: 'alert', text: '並べていない組は不正解になります。このまま確定する時は、もう一度「確定する」を押してください。' }));
+      var go = btn('確定する', function () { if (!all && !hv.orderWarn) { hv.orderWarn = true; render(); return; } submitLight(); });
       root.appendChild(h('div', { class: 'bar' }, go));
     } else if (hv.mode === 'lresult') root.appendChild(lightResult(topic));
     return root;
@@ -2496,21 +2545,21 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
     if (r.cloze) {
       c.appendChild(h('p', { text: '穴埋め ' + r.cloze.score + '%(' + (Math.round(r.cloze.sum * 2) / 2) + ' / ' + r.cloze.n + ')  ' + (L.clozePass(r.cloze.rate) ? '8割以上' : '8割に届かない') }));
     }
-    c.appendChild(h('p', { text: '並べ替え ' + (r.order.allOk ? '全部正しい' : r.order.okCount + ' / ' + r.order.groups.length + ' 組が正しい') }));
+    c.appendChild(h('p', { text: '並べ替え ' + (r.order.reused ? '前回全部正しい(今回は出していません)' : r.order.allOk ? '全部正しい' : r.order.okCount + ' / ' + r.order.groups.length + ' 組が正しい') }));
     if (!r.pass) { var cl = !r.cloze || L.clozePass(r.cloze.rate); c.appendChild(h('p', { class: 'ng', text: (cl ? '' : '穴埋めが8割に届かない') + (cl || r.order.allOk ? '' : '/') + (r.order.allOk ? '' : '並べ替えに間違いがある') })); }
     root.appendChild(c);
     function list(title, arr) { if (!arr.length) return; root.appendChild(h('h2', { text: title })); arr.forEach(function (x) { root.appendChild(h('p', { text: x })); }); }
     if (r.cloze) list('間違えた空欄の答え', r.cloze.items.filter(function (x) { return x.g < 1; }).map(function (x) {
       return '【' + x.n + '】 ' + x.w + (x.g > 0 ? '(ひらがな・誤字:半分の点)' : '') + '  あなた:' + (x.input || '(空欄)');
     }));
-    list('並べ替えの正しい順', r.order.groups.filter(function (g) { return !g.ok; }).map(function (g) { return '組 ' + (g.gi + 1) + ':' + g.correct.join(' → ') + '  あなた:' + (g.picked.join(' → ') || '(未入力)'); }));
+    list('並べ替えの正しい順', r.order.groups.filter(function (g) { return !g.ok; }).map(function (g) { return '組 ' + (g.gi + 1) + ':' + g.correct.join(' → ') + '  あなた:' + (g.picked.length ? g.picked.join(' → ') + (g.picked.length < g.correct.length ? '(途中まで)' : '') : '(未入力)'); }));
     var dec = hv.dec;
     if (dec === 'next') {
       root.appendChild(h('p', { class: 'muted', text: '段2(並べ替え)まで受かりました。続けて、段3の全文を書きます。' }));
       root.appendChild(btn('続けて全文を書く', function () { hview.free = false; hview.mode = 'writing'; hview.text = ''; hview.started = Date.now(); hview.confirm = false; hview.notice = ''; render(); }));
     } else if (dec === 'rewrite') {
       var only2next = L.lightPlan(L.lightStages(((progress.hakushi || {})[topic.id] || {}).tries)) === 'order';
-      root.appendChild(h('p', { class: 'muted', text: only2next ? '穴埋めは合格しています。並べ替えだけ、もう1回やります(例文は「例文を見る」で開けます)。' : '抜けた所を確かめました。もう1回、例文を読むところからやります。' }));
+      root.appendChild(h('p', { class: 'muted', text: only2next ? '穴埋めは合格しています。並べ替えだけ、もう1回やります(例文は「例文を見る」で開けます)。' : L.redoPrev(((progress.hakushi || {})[topic.id] || {}).tries) ? '間違えた空欄だけ、もう1回解きます。' : '抜けた所を確かめました。もう1回、例文を読むところからやります。' }));
       root.appendChild(btn('もう一度', startLight));
     } else {
       if (dec === 'tomorrow') root.appendChild(h('p', { class: 'warn', text: hv.closed ? '合格には届きませんでした。抜けた所を確かめてください。' : '明日の最初にもう一度出ます。合格するか2回やるまで、明日の動画には進めません。' }));
@@ -2567,8 +2616,8 @@ table.t td.vp{font-size:14px;color:var(--sub);overflow-wrap:anywhere}
       var sg = L.lightStages(((progress.hakushi || {})[topic.id] || {}).tries), rl = !lt && !sg.s2;
       root.appendChild(stageNode(sg));
       if (lt || rl) {
-        var only = L.lightPlan(sg) === 'order';
-        root.appendChild(h('p', { class: 'muted', text: only ? '穴埋めは合格済みです。並べ替えだけやり直します(古い順にタップ)。' : '例文を読む → 穴埋め → 並べ替え。穴埋め8割以上で、並べ替えが全部正しければ合格です。貼り付けはできません。途中で別の画面に移ると最初からやり直しです。' }));
+        var only = L.lightPlan(sg) === 'order', again = !only && !!L.redoPrev(((progress.hakushi || {})[topic.id] || {}).tries);
+        root.appendChild(h('p', { class: 'muted', text: only ? '穴埋めは合格済みです。並べ替えだけやり直します(古い順にタップ)。' : again ? '前回間違えた空欄だけ解き直します(例文は出ません)。言えた分と合わせて穴埋め8割以上、並べ替えが全部正しければ合格です。貼り付けはできません。途中で別の画面に移ると最初からやり直しです。' : '例文を読む → 穴埋め → 並べ替え。穴埋め8割以上で、並べ替えが全部正しければ合格です。貼り付けはできません。途中で別の画面に移ると最初からやり直しです。' }));
         if (rl) root.appendChild(h('p', { class: 'muted', text: '段2(並べ替え)まで受かっていないので、先に段1・2をします。受かったら、続けて全文を書きます。' }));
         root.appendChild(btn('はじめる', startLight));
         if (lt) root.appendChild(h('p', {}, small('全文で書く(合否には使いません)', startFull)));
