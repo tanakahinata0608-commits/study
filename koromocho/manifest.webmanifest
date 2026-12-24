@@ -1,0 +1,16 @@
+{
+  "name": "ころも帖",
+  "short_name": "ころも帖",
+  "description": "自分の服とコーデを残す、電波がなくても使えるクローゼット",
+  "lang": "ja",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F3EE",
+  "theme_color": "#F6F3EE",
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
