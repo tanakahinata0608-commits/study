@@ -318,6 +318,30 @@
       return JSON.parse(fromUtf8(plain));
     }
 
+    /* ----- 動画など大きなファイル(復号して、その場だけのリンクにする) -----
+       押した時に1本だけ取る。先読みしない・端末に保存しない。前に作ったリンクは捨てる(メモリを空ける) */
+    var lastMedia = null;
+    async function fetchBlobUrl(url, mime) {
+      var kb = getKeyB64();
+      if (!kb) throw new Error('合言葉の鍵がありません(入口で合言葉を入れてください)');
+      var U = env.URL || (typeof URL !== 'undefined' ? URL : null), B = env.Blob || (typeof Blob !== 'undefined' ? Blob : null);
+      if (!U || !U.createObjectURL || !B) throw new Error('このブラウザでは再生の準備ができません');
+      if (lastMedia && lastMedia.url === url) return lastMedia.href;
+      var r = await env.fetch(url + '.enc');
+      if (!r.ok) throw new Error(r.status === 404 ? 'この動画はまだ置かれていません' : '動画を取れません(' + r.status + ')。電波を確かめてください');
+      var plain;
+      try { plain = await cryptoApi.decrypt(fromB64(kb), new Uint8Array(await r.arrayBuffer())); }
+      catch (e) { throw new Error('動画を開けません。合言葉が違うか、ファイルがこわれています'); }
+      if (lastMedia) { try { U.revokeObjectURL(lastMedia.href); } catch (e) { /* 無くてもよい */ } }
+      lastMedia = { url: url, href: U.createObjectURL(new B([plain], { type: mime || 'application/octet-stream' })) };
+      return lastMedia.href;
+    }
+    function videoUrl(nn) {
+      nn = String(nn);
+      if (!/^[0-9]{2}$/.test(nn)) return Promise.reject(new Error('動画の番号が違います'));
+      return fetchBlobUrl('./video/' + nn + '.mp4', 'video/mp4');
+    }
+
     /* ----- 引き継ぎ用の文字列 ----- */
     function exportAll(app) {
       app = app || conf.app;
@@ -374,6 +398,8 @@
       version: conf.version || null,
       boot: boot,
       fetchJson: fetchJson,
+      fetchBlobUrl: fetchBlobUrl,
+      videoUrl: videoUrl,
       db: { doc: function (path) { return dbDoc(conf.app, path); } },
       status: function () { var s = appStatus(conf.app); return { sync: s.sync, lastSent: s.lastSent }; },
       onStatus: function (cb, app) {

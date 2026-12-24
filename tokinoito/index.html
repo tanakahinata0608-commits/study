@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"af750381fad6"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"0c78eb0f2518"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -323,6 +323,30 @@
       return JSON.parse(fromUtf8(plain));
     }
 
+    /* ----- 動画など大きなファイル(復号して、その場だけのリンクにする) -----
+       押した時に1本だけ取る。先読みしない・端末に保存しない。前に作ったリンクは捨てる(メモリを空ける) */
+    var lastMedia = null;
+    async function fetchBlobUrl(url, mime) {
+      var kb = getKeyB64();
+      if (!kb) throw new Error('合言葉の鍵がありません(入口で合言葉を入れてください)');
+      var U = env.URL || (typeof URL !== 'undefined' ? URL : null), B = env.Blob || (typeof Blob !== 'undefined' ? Blob : null);
+      if (!U || !U.createObjectURL || !B) throw new Error('このブラウザでは再生の準備ができません');
+      if (lastMedia && lastMedia.url === url) return lastMedia.href;
+      var r = await env.fetch(url + '.enc');
+      if (!r.ok) throw new Error(r.status === 404 ? 'この動画はまだ置かれていません' : '動画を取れません(' + r.status + ')。電波を確かめてください');
+      var plain;
+      try { plain = await cryptoApi.decrypt(fromB64(kb), new Uint8Array(await r.arrayBuffer())); }
+      catch (e) { throw new Error('動画を開けません。合言葉が違うか、ファイルがこわれています'); }
+      if (lastMedia) { try { U.revokeObjectURL(lastMedia.href); } catch (e) { /* 無くてもよい */ } }
+      lastMedia = { url: url, href: U.createObjectURL(new B([plain], { type: mime || 'application/octet-stream' })) };
+      return lastMedia.href;
+    }
+    function videoUrl(nn) {
+      nn = String(nn);
+      if (!/^[0-9]{2}$/.test(nn)) return Promise.reject(new Error('動画の番号が違います'));
+      return fetchBlobUrl('./video/' + nn + '.mp4', 'video/mp4');
+    }
+
     /* ----- 引き継ぎ用の文字列 ----- */
     function exportAll(app) {
       app = app || conf.app;
@@ -379,6 +403,8 @@
       version: conf.version || null,
       boot: boot,
       fetchJson: fetchJson,
+      fetchBlobUrl: fetchBlobUrl,
+      videoUrl: videoUrl,
       db: { doc: function (path) { return dbDoc(conf.app, path); } },
       status: function () { var s = appStatus(conf.app); return { sync: s.sync, lastSent: s.lastSent }; },
       onStatus: function (cb, app) {
@@ -603,6 +629,26 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
 .vrow button.small{flex:0 0 auto;padding:6px 10px}
 @media (min-width:900px){#app.wide{max-width:1100px}}
 
+/* ---- 12/24 正誤・史料カード・「なぜ」 ---- */
+.tf4{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tf4 .btn{margin:0}
+.shiryo{line-height:2.2}
+textarea.nz{min-height:130px}
+.cnt{font-size:16px;color:var(--sub);font-family:system-ui,"Yu Gothic",sans-serif}
+.cnt.ng{color:var(--ng)}
+button.btn.opt[aria-pressed=true]{border-color:var(--accent);border-width:3px;font-weight:700}
+button.small.srt{flex:1 1 100%;text-align:left;line-height:1.5}
+
+/* ---- 12/24 復習動画の再生 ---- */
+.vbox{position:fixed;inset:0;z-index:50;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch}
+.vin{max-width:900px;margin:0 auto;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
+.vin video{display:block;width:100%;max-height:60vh;background:#000;border-radius:6px}
+.vctl{display:flex;gap:8px;margin:10px 0}
+.vctl .btn{flex:1;margin:0;padding:10px 4px}
+.vrates{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+.vrates button.small{padding:6px 10px}
+button.small.vplay{margin:4px 8px 4px 0}
+
 </style>
 </head>
 <body>
@@ -622,8 +668,8 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   var BASE_LESSON = 4;
   var DEFAULT_PLAN = { perDay: 12, speed: 1.25, roundEnd: '', stage: 'kyotsu', offDays: [], round: 1, stars: [3], note: '' };
   var FLOW_NEW_MAX = 2, FLOW_REVIEW_MAX = 10, FLOW_SEC_PER_CENTURY = 180, FLOW_SEC_PER_Q = 15, FLOW_SEC_PAIR = 45, FLOW_SEC_SORT = 40, FLOW_SORT_MAX = 5;
-  var SEC_PER_Q = 12, REVIEW_MAX = 70, DAY_MAX = 16, INTERVALS = [1, 3, 7];
-  L.BASE_LESSON = BASE_LESSON; L.REVIEW_MAX = REVIEW_MAX; L.DAY_MAX = DAY_MAX; L.SEC_PER_Q = SEC_PER_Q;
+  var SEC_PER_Q = 12, REVIEW_MAX = 70, REVIEW_MAX2 = 100, DAY_MAX = 16, INTERVALS = [1, 3, 7];
+  L.BASE_LESSON = BASE_LESSON; L.REVIEW_MAX = REVIEW_MAX; L.REVIEW_MAX2 = REVIEW_MAX2; L.DAY_MAX = DAY_MAX; L.SEC_PER_Q = SEC_PER_Q;
 
   /* ---------- 日付 ---------- */
   function p2(n) { return n < 10 ? '0' + n : '' + n; }
@@ -724,10 +770,12 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     return c;
   };
   L.isDue = function (c, today) { return !!c && !c.done && !!c.due && c.due <= today; };
-  // cards: {key:card} 全体。返り値: [{id, ask:[i..]}] 最大70問(問題単位)。
-  // 半分は「前に勉強した日(ふつうは昨日)に間違えた問題」、残りは ×が多い順→期限の古い順。片方が足りなければ、もう片方で埋める
-  L.dueItems = function (cards, today, max) {
-    var by = {}, k, c, s, lastDay = '';
+  // cards: {key:card} 全体。返り値: [{id, ask:[i..]}] 最大 L.reviewCap(today) 問(問題単位)。
+  // 半分は「前に勉強した日(ふつうは昨日)に間違えた問題」。残りは 1/5 までと試験の前日は ×が多い順→期限の古い順、
+  // 1/6 からは 期限の古い順→×が多い順(1回だけ間違えた問題が、後回しのまま出なくなるのを防ぐ)。片方が足りなければ、もう片方で埋める
+  // starOf(id) を渡すと、★3の問題を先に(1/10 に1周目が残っている時)
+  L.dueItems = function (cards, today, max, starOf) {
+    var by = {}, k, c, s, lastDay = '', top = function (x) { return starOf && starOf(x.id) === 3 ? 0 : 1; };
     for (k in cards) { c = cards[k]; if (L.isDue(c, today) && c.ng > 0 && !c.streak && c.last && c.last < today && c.last > lastDay) lastDay = c.last; }
     for (k in cards) {
       c = cards[k]; if (!L.isDue(c, today)) continue;
@@ -738,13 +786,17 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       if (c.due < by[s.id].due) by[s.id].due = c.due;
     }
     var arr = Object.keys(by).map(function (i) { by[i].ask.sort(function (a, b) { return a - b; }); return by[i]; });
-    arr.sort(function (a, b) { return (b.ng - a.ng) || (a.due < b.due ? -1 : a.due > b.due ? 1 : 0) || (a.id < b.id ? -1 : 1); });
-    max = max || REVIEW_MAX;
-    var a = arr.filter(function (x) { return x.recent; }), b = arr.filter(function (x) { return !x.recent; }), nb = Math.min(b.length, max - Math.min(a.length, Math.ceil(max / 2)));
+    arr.sort(function (a, b) { return (top(a) - top(b)) || (b.ng - a.ng) || (a.due < b.due ? -1 : a.due > b.due ? 1 : 0) || (a.id < b.id ? -1 : 1); });
+    max = max || L.reviewCap(today);
+    var a = arr.filter(function (x) { return x.recent; }), b = arr.filter(function (x) { return !x.recent; });
+    if (today >= TF_FROM && !L.isEve(today)) b.sort(function (x, y) { return (top(x) - top(y)) || (x.due < y.due ? -1 : x.due > y.due ? 1 : 0) || (y.ng - x.ng) || (x.id < y.id ? -1 : 1); });
+    var nb = Math.min(b.length, max - Math.min(a.length, Math.ceil(max / 2)));
     return a.slice(0, max - nb).concat(b.slice(0, nb)).map(function (x) { return { id: x.id, ask: x.ask }; });
   };
+  // ふだんの日の復習の上限。1/5 までは70(1周目の日を長くしない)、1/6 からは100(12/24 本人の希望「復習を多めに」)
+  L.reviewCap = function (today) { return today >= TF_FROM ? REVIEW_MAX2 : REVIEW_MAX; };
   // その日の復習の上限。試験の前日は「×だけ」に復習の分も入るので、別には出さない
-  L.reviewMax = function (today, ph) { return !L.isEve(today) ? REVIEW_MAX : ph && ph.name === 'r1' ? EVE_Q_MAX / 2 : 0; };
+  L.reviewMax = function (today, ph) { return !L.isEve(today) ? L.reviewCap(today) : ph && ph.name === 'r1' ? EVE_Q_MAX / 2 : 0; };
 
   /* ---------- 次にやること ---------- */
   // ctx: {today, plan, progress:{lessonDone,step,lessons,hakushi,chTest,revDone}, lessons:[{no,ch,sec,ids}], info:{id:{star}}, topics:[], dueItems:[]}
@@ -769,7 +821,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     var pg = ctx.progress;
     if (ctx.dueItems && ctx.dueItems.length && !done.review) tasks.push({ key: 'review', type: 'review', n: ctx.dueItems.length });
     if (ctx.centuries && ctx.centuries.length && !done.flowreview) { // 世紀の流れの復習(期限の来た2択と並べ替え)
-      var fix = L.flowIndex(ctx.centuries), fd = L.flowDue(pg.flow, fix, ctx.today, FLOW_REVIEW_MAX - ((pg.step || {}).fq || 0), FLOW_SORT_MAX - ((pg.step || {}).fs || 0)), fqs = L.flowQs(fd, fix);
+      var fix = L.flowIndex(ctx.centuries.concat(ctx.tema || [])), fd = L.flowDue(pg.flow, fix, ctx.today, FLOW_REVIEW_MAX - ((pg.step || {}).fq || 0), FLOW_SORT_MAX - ((pg.step || {}).fs || 0)), fqs = L.flowQs(fd, fix);
       if (fd.length) tasks.push({ key: 'flowreview', type: 'flowreview', n: fqs.length, ids: fd, secs: L.flowSecs(fqs) });
     }
     L.hakushiRetryList(pg, ctx.today).forEach(function (id) { if (!done['hretry:' + id]) { tasks.push({ key: 'hretry:' + id, type: 'hakushi', id: id, retry: true }); queued[id] = 1; } });
@@ -792,12 +844,12 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     var todayCount = lessonDone - startLesson, remain = Math.max(0, target - todayCount);
     var lasts = L.chapterLasts(lessons), byNo = {}, i;
     for (i = 0; i < lessons.length; i++) byNo[lessons[i].no] = lessons[i];
-    headTasks(ctx, tasks, queued, done);
+    headTasks(ctx, tasks, queued, done); extraTasks(ctx, tasks, exOf(ctx, null, 'round'));
     if (ctx.today >= D.HIST_FROM && ctx.today <= D.R2_END) { // 1周目が遅れていても、終えた授業の歴史総合は 1/12 までに出す
       var hi = L.histItems(ctx, lessonDone), hd = step.hDone || 0, hn = Math.ceil((hi.length + hd) / (L.diffDays(ctx.today, D.R2_END) + 1)) - hd;
       pushItems(tasks, 'hist', hi.slice(0, Math.max(0, hn)), GROUP_MAX);
     }
-    var eve = L.isEve(ctx.today), evN = (step.q || 0) + (step.fq || 0) + (step.fs || 0) + askCount(tasks); // 試験の前日:全部で100問まで
+    var eve = L.isEve(ctx.today), evN = (step.q || 0) + (step.fq || 0) + (step.fs || 0) + eveTf(step, tasks, ctx.today) + askCount(tasks); // 試験の前日:全部で100問まで
     var vt = L.videoTasks(ctx, lessonDone, Math.min(total, lessonDone + remain));
     vt.head.forEach(function (t) { tasks.push(t); });
 
@@ -853,6 +905,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     W_END: '2027-02-17', FINAL: '2027-02-18', EXAM: '2027-02-19', CHECK: '2027-02-01',
     SPARE: ['2027-02-07', '2027-02-12', '2027-02-14', '2027-02-17']
   };
+  var FULL_DAY = 2, BREAK_Q = 90, TF_FROM = '2027-01-06', TF_DAY = 6, TF_EVE = 10, TF_SEC_PAIR = 45, TF_SEC_ONE = 20, SH_SEC = 360, SH_REV_SEC = 150, SH_REV_MAX = 1, NZ_SEC = 600, NZ_EVERY = 2;
   var GROUP_MAX = 30, DAY_Q_MAX = 300, R2_DAY_Q_MAX = 450, EVE_Q_MAX = 100, ONCE_DAY = 40, ONCE_GROUP = 20, R3_SORT_N = 6, LATE_CH = 4, CHECK_N = 50, CHECK_PASS = 40;
   L.DATES = D; L.GROUP_MAX = GROUP_MAX; L.DAY_Q_MAX = DAY_Q_MAX; L.CHECK_N = CHECK_N;
   L.EVE_Q_MAX = EVE_Q_MAX; L.ONCE_DAY = ONCE_DAY;
@@ -962,7 +1015,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     return items.length;
   }
   function askCount(tasks) { // 作業の中の問題の数(流れの復習は、元の2択と並べ替えの数)
-    return tasks.reduce(function (a, t) { return a + (t.type === 'flowreview' || t.type === 'r3sort' ? t.ids.length : t.type === 'check' ? CHECK_N : t.type === 'review' || t.type === 'hist' ? t.n : 0); }, 0);
+    return tasks.reduce(function (a, t) { return a + (t.type === 'flowreview' || t.type === 'r3sort' || t.type === 'tf' ? t.ids.length : t.type === 'check' ? CHECK_N : t.type === 'review' || t.type === 'hist' ? t.n : 0); }, 0);
   }
   L.roundEligible = function (ctx, key, ls) {
     var cards = ctx.cards || {}, info = ctx.info || {}, mk = L.lessonMark((ctx.progress.lessons || {})[ls.no], key), out = [];
@@ -1087,7 +1140,9 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     function wrong(id) { return q[id] && q[id].ng > 0 && !q[id].done; }
     function free(id) { return !(wrong(id) && q[id].due && q[id].due <= ctx.today) && !(q[id] && q[id].last === ctx.today); } // 期限の来た分は「流れの復習」で出る
     out = all.filter(function (id) { return wrong(id) && free(id); }).sort(function (a, b) { return (q[b].ng - q[a].ng) || (all.indexOf(a) - all.indexOf(b)); }).slice(0, Math.max(0, n));
-    var rest = all.filter(function (id, k) { return k % 3 === day && !wrong(id) && free(id); }), left = Math.min(rest.length, Math.max(0, n - out.length));
+    var rest = all.filter(function (id, k) { return k % 3 === day && !wrong(id) && free(id); }), tm = L.temaFresh(ctx).slice(0, Math.floor(Math.max(0, n - out.length) / 2)); // 半分は世紀をまたぐもの
+    out = out.concat(tm);
+    var left = Math.min(rest.length, Math.max(0, n - out.length));
     for (i = 0; i < left; i++) out.push(rest[Math.floor(i * rest.length / left)]);
     return out;
   };
@@ -1099,24 +1154,30 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   function buildRounds(ctx, ph) {
     var pg = ctx.progress, step = pg.step || {}, done = step.done || {}, tasks = [], queued = {}, key = ph.round, sum = 0;
     headTasks(ctx, tasks, queued, done);
+    var dt = step.rTag === L.dayTag(ph) && step.rTarget != null ? { mode: step.rMode, target: step.rTarget, behind: !!step.rBehind } : L.dayTarget({ today: ctx.today, plan: ctx.plan, progress: pg, lessons: ctx.lessons, info: ctx.info, cards: ctx.cards, phase: ph });
+    var ex = exOf(ctx, ph, dt.mode); extraTasks(ctx, tasks, ex);
     var vt = L.videoTasks(ctx, pg.lessonDone || 0, pg.lessonDone || 0);
     vt.head.forEach(function (t) { tasks.push(t); });
     if (L.checkNeeded(ctx.today, ph, pg)) tasks.push({ key: 'check', type: 'check' });
-    var dt = step.rTag === L.dayTag(ph) && step.rTarget != null ? { mode: step.rMode, target: step.rTarget, behind: !!step.rBehind } : L.dayTarget({ today: ctx.today, plan: ctx.plan, progress: pg, lessons: ctx.lessons, info: ctx.info, cards: ctx.cards, phase: ph });
     var early = 0; ctx.lessons.forEach(function (l) { if (l.ch < LATE_CH) early = Math.max(early, l.no); }); // 近世までの最後の授業
+    var fullN = L.fullToday(pg, ctx.today), fullMore = 0, tmN = 0;
     function addTopics(maxAfter, min) { // min=これより後の区切りだけ(近代・現代を先にする時に、古い時代の白紙と世紀を出さない)
       var after = {}; (ctx.topics || []).concat(ctx.centuries || []).forEach(function (x) { after[x.id] = x.after; });
       L.roundTopics(ctx, key, maxAfter).forEach(function (t) {
-        if (queued[t.id] || t.after <= (min || 0)) return; queued[t.id] = 1;
+        if (queued[t.id] || t.after <= (min || 0)) return;
+        if (!fullN[t.id]) { if (Object.keys(fullN).length + fullMore >= FULL_DAY) return; fullMore++; } // 全文の白紙は1日2題まで。残りは次の日に
+        queued[t.id] = 1;
         tasks.push({ key: 'rhak:' + key + ':' + t.id, type: 'hakushi', id: t.id, round: key });
       });
       L.roundCenturies(ctx.centuries, key, maxAfter, pg.flow).forEach(function (id) { // 同じ区切りで、世紀の「並べ替えと2択」をその周に1回
         if (queued['c:' + id] || after[id] <= (min || 0)) return; queued['c:' + id] = 1;
-        tasks.push({ key: 'rcen:' + key + ':' + id, type: 'century', id: id, round: key, sortOnly: true });
+        var ct = { key: 'rcen:' + key + ':' + id, type: 'century', id: id, round: key, sortOnly: true }, so = L.roundSorts(ctx, key, id, tmN);
+        if (so) { ct.sorts = so; tmN++; }
+        tasks.push(ct);
       });
     }
     if (dt.mode === 'round' && key) {
-      var budget = Math.max(0, dt.target - (step.rDone || 0)), upTo = ((pg.rounds || {})[key] || {}).upTo || 0;
+      var budget = Math.max(0, dt.target - (step.rDone || 0) - (ex.cutR || 0)), upTo = ((pg.rounds || {})[key] || {}).upTo || 0;
       if (key === '2') { sum = pushItems(tasks, 'hist', L.histItems(ctx, Infinity).slice(0, budget), GROUP_MAX); budget -= sum; } // 歴史総合が先
       var rg = L.roundGroups(ctx, key, budget, dt.behind), prev = null, inQ = {};
       addTopics(upTo);
@@ -1132,21 +1193,23 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       });
       if (rg.exhausted) addTopics(Infinity);
       else if (prev && prev.isLast) addTopics(prev.no, prev.ahead ? early : 0);
+      if (key === '2') tasks = withBreaks(tasks, step.rDone || 0, done);
     } else {
       var xn = (step.xDone || []).length, xb = DAY_Q_MAX - xn;
       if (ph.name === 'r3' && ctx.centuries && ctx.centuries.length && !done.r3sort) { // 直前の3日も並べ替えを出す
-        var fr1 = tasks.filter(function (t) { return t.type === 'flowreview'; })[0], ix = L.flowIndex(ctx.centuries), dueS = fr1 ? fr1.ids.filter(function (id) { return ix[id].kind === 'sort'; }).length : 0;
+        var fr1 = tasks.filter(function (t) { return t.type === 'flowreview'; })[0], ix = L.flowIndex(ctx.centuries.concat(ctx.tema || [])), dueS = fr1 ? fr1.ids.filter(function (id) { return ix[id].kind === 'sort'; }).length : 0;
         var so = L.r3Sorts(ctx, R3_SORT_N - dueS - (step.fs || 0)); if (so.length) tasks.push({ key: 'r3sort', type: 'r3sort', ids: so, n: so.length });
       }
       if (L.isEve(ctx.today)) { // 試験の前日:流れの復習・並べ替え・8割チェックも合わせて100問まで
-        var ck = (pg.checks || {})[D.CHECK]; xb = EVE_Q_MAX - xn - (step.fq || 0) - (step.fs || 0) - askCount(tasks) - (ck && ck.at === ctx.today ? CHECK_N : 0);
+        var ck = (pg.checks || {})[D.CHECK]; xb = EVE_Q_MAX - xn - (step.fq || 0) - (step.fs || 0) - eveTf(step, tasks, ctx.today) - askCount(tasks) - (ck && ck.at === ctx.today ? CHECK_N : 0);
       }
+      if (ex.cutX) xb = Math.min(xb, sumN(L.xGroups(ctx, null))) - ex.cutX; // 正誤などに置きかえた分
       L.xGroups(ctx, Math.max(0, xb)).forEach(function (g, i) {
         tasks.push({ key: 'xg:' + i + ':' + g.items[0].id, type: 'xgroup', items: g.items, n: g.n }); sum += g.n;
       });
     }
     if (ph.name === 'waseda') { // 一度で言えた★3を、1日40問ずつもう一度(ほかの問題の後)
-      sum += pushItems(tasks, 'once', L.onceItems(ctx, ONCE_DAY - (step.oDone || 0), inQ), ONCE_GROUP);
+      sum += pushItems(tasks, 'once', L.onceItems(ctx, ONCE_DAY - (step.oDone || 0) - (ex.cutO || 0), inQ), ONCE_GROUP);
     }
     vt.tail.forEach(function (t) { tasks.push(t); });
     return { tasks: tasks, next: tasks[0] || null, target: dt.target, startLesson: 0, remainLessons: 0, remainQ: sum, phase: ph, mode: dt.mode };
@@ -1169,6 +1232,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       if (t.type === 'ctest') nq += 20;
       if (t.type === 'rgroup' || t.type === 'xgroup' || t.type === 'hist' || t.type === 'once') nq += t.n;
       if (t.type === 'check') nq += CHECK_N;
+      if (t.type === 'tf' || t.type === 'shiryo' || t.type === 'naze') extra += t.secs;
     });
     return L.estimateSeconds({ videoSecs: vs, questions: nq, speed: speed }) + extra;
   };
@@ -1295,10 +1359,18 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     var e = L.normText(ev); if (e.length < 4) return false;
     return L.normText(text).indexOf(e) >= 0;
   };
-  // sample の返事(信用しない)を整える。根拠が本人の文にない所は「書けていない」
+  // 採点の返事として読める形か。聞いた所(つながり・why・順番)の答えが配列で無い、中身が1つも読めない時は false
+  function judgeShape(j, nl, np, no) {
+    function list(a, need) { // 空の配列は「書けている所が無い」という答えとして受け取る
+      if (a == null) return !need;
+      return Array.isArray(a) && (!need || !a.length || a.some(function (x) { return !!x && Number.isInteger(x.i) && x.i >= 0 && x.i < need && typeof x.ok === 'boolean'; }));
+    }
+    return !!j && typeof j === 'object' && !Array.isArray(j) && ['links', 'why', 'order', 'wrong'].some(function (k) { return Array.isArray(j[k]); }) && list(j.links, nl) && list(j.why, np) && list(j.order, no) && list(j.wrong, 0);
+  }
+  // sample の返事(信用しない)を整える。根拠が本人の文にない所は「書けていない」。空や形の違う返事は null(=採点待ち)
   L.parseJudge = function (json, text, topic) {
-    var j = json && typeof json === 'object' ? json : {};
-    var nl = (topic.links || []).length, np = topic.why && topic.why.points ? topic.why.points.length : 0;
+    var j = json, nl = (topic.links || []).length, np = topic.why && topic.why.points ? topic.why.points.length : 0;
+    if (!judgeShape(j, nl, np, L.gradeOrder(text, topic).groups.some(function (g) { return g.check; }) ? topic.order.length : 0)) return null;
     function arr(a, n) {
       var out = [], i, m = {}; (Array.isArray(a) ? a : []).forEach(function (x) { if (x && Number.isInteger(x.i)) m[x.i] = x; });
       for (i = 0; i < n; i++) { var x = m[i]; out.push(!!(x && x.ok === true && typeof x.evidence === 'string' && L.verifyEvidence(text, x.evidence))); }
@@ -1670,7 +1742,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     var by = {}; (c.events || []).forEach(function (e) { by[e.id] = e; });
     return (sort.items || []).map(function (id, i) { return { e: by[id], i: i }; }).filter(function (x) { return x.e; })
       .sort(function (a, b) { return ((a.e.y || 0) - (b.e.y || 0)) || (a.i - b.i); })
-      .map(function (x) { return { id: x.e.id, w: x.e.w, yt: x.e.yt || (x.e.y + '年'), y: x.e.y }; });
+      .map(function (x) { return { id: x.e.id, w: x.e.w, yt: x.e.yt || (x.e.y + '年'), y: x.e.y, d: x.e.d || '' }; });
   };
   // picks=タップした順(正しい順の何番目か)。同じ出来事名は取りちがえない
   L.sortJudge = function (c, sort, picks) {
@@ -1733,7 +1805,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   L.flowRecordSort = function (flow, qid, ok, today) { return ok && !((flow || {}).q || {})[qid] ? flowCopy(flow) : L.flowRecordQ(flow, qid, ok, today); };
   // 出した形(sort・cause・pair)のとおりに記録する。組み合わせは、元の2択それぞれに同じ結果を付ける
   L.flowRecord = function (flow, x, ok, today) {
-    if (x.kind === 'sort') return L.flowRecordSort(flow, x.id, ok, today);
+    if (x.kind === 'sort') return x.ref && x.ref.tema ? L.flowRecordOnce(flow, x.id, ok, today) : L.flowRecordSort(flow, x.id, ok, today);
     return (x.ids || [x.id]).reduce(function (f, id) { return L.flowRecordQ(f, id, ok, today); }, flow);
   };
   L.flowFinish = function (flow, cid, ok, n, today) { var f = flowCopy(flow); f.done[cid] = { at: today, ok: ok, n: n }; return f; };
@@ -2080,6 +2152,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   // 今日の流れに出す復習動画。返り値 {head:[最初に], after:{授業番号:[その問題の後]}, tail:[最後に]}
   // lessonDone=終えた授業、maxNo=今日進む最後の授業
   L.videoTasks = function (ctx, lessonDone, maxNo) {
+    var stp = (ctx.progress || {}).step || {}, first = stp.startLesson == null ? lessonDone : stp.startLesson; // これより後の授業が、今日の範囲
     var res = { head: [], after: {}, tail: [] }, vid = (ctx.progress || {}).vid || {}, vo = ctx.vorder;
     if (!vo || !vo.order) return res;
     var after = vo.after || {}, later = vid.later || {}, today = ctx.today, used = 0, recUsed = false, list = [], picked = {};
@@ -2097,7 +2170,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (from !== null) vo.order.forEach(function (v) {
       var a = after[v], e = vid[v];
       if (picked[v] || typeof a !== 'number' || a <= from || a > Math.max(maxNo, lessonDone) || (e && e.seen)) return;
-      picked[v] = 1; list.push({ v: v, rec: false, where: a <= lessonDone ? 'head' : a, pri: 2 });
+      picked[v] = 1; list.push({ v: v, rec: false, where: a <= lessonDone ? 'head' : a, pri: a > first ? 1 : 3 }); // 今日の範囲の動画を先に、たまっている分は残った枠で
     });
     if (!recUsed) {
       var weak = L.weakSections(vid, today), i, j;
@@ -2106,7 +2179,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
         for (j = 0; j < vs.length; j++) {
           var v = vs[j], e = vid[v];
           if (picked[v] || !(after[v] <= lessonDone) || (e && e.seen === today)) continue;
-          list.push({ v: v, rec: true, where: 'head', pri: 1 }); recUsed = true; break;
+          list.push({ v: v, rec: true, where: 'head', pri: 2 }); recUsed = true; break;
         }
       }
     }
@@ -2118,9 +2191,293 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       });
     return res;
   };
-  L.videoLabel = function (v, title, min, file) {
+  /* ---------- 12/24 正誤・史料カード・50字の「なぜ」・テーマの並べ替え ----------
+     記録は progress.flow.q に、世紀の2択と同じカードの形で入れる(id の頭が tf・sh・nz・ts)。前の版は、知らない id を読み飛ばす。
+     最初から正しければ {done:true} だけ残す(=もう出した印)。間違えたら 翌日→3日後→7日後 */
+  L.TF_FROM = TF_FROM; L.TF_DAY = TF_DAY;
+  function sumN(gs) { return gs.reduce(function (a, g) { return a + g.n; }, 0); }
+  function flowQ(ctx) { return ((ctx.progress || {}).flow || {}).q || {}; }
+  L.flowRecordOnce = function (flow, id, ok, today) {
+    var f = flowCopy(flow), c = f.q[id], n = {}, k;
+    if (!ok || (c && !c.done)) return L.flowRecordQ(flow, id, ok, today);
+    for (k in c || { ok: 0, ng: 0, st: 0, streak: 0 }) n[k] = (c || {})[k] || 0;
+    n.ok = (n.ok || 0) + 1; n.ng = n.ng || 0; n.streak = (n.streak || 0) + 1; n.last = today; n.due = null; n.done = true;
+    f.q[id] = n; return f;
+  };
+  // 授業を全部終えた区切り {区切りid: 1}。まだ習っていない区切りの問題は出さない
+  L.learnedSecs = function (nen, lessonDone) {
+    var m = {}; (nen || []).forEach(function (s) { if ((s.les || []).length && s.les.every(function (n) { return n <= lessonDone; })) m[s.id] = 1; }); return m;
+  };
+  // list(正誤・史料)を {due:期限の来た id, fresh:まだ出していないもの} に分ける
+  function splitPool(ctx, list) {
+    var ls = L.learnedSecs(ctx.nen, (ctx.progress || {}).lessonDone || 0), q = flowQ(ctx), due = [], fresh = [], old = [];
+    (list || []).forEach(function (x) {
+      var c = q[x.id];
+      if (!c) { if (ls[x.sec]) fresh.push(x); } else if (!c.done && c.due && c.due <= ctx.today) due.push(x); else if (c.done && c.last && L.diffDays(c.last, ctx.today) >= 7) old.push(x);
+    });
+    due.sort(function (a, b) { return (q[a.id].due < q[b.id].due ? -1 : q[a.id].due > q[b.id].due ? 1 : 0) || (q[b.id].ng - q[a.id].ng) || (a.id < b.id ? -1 : 1); });
+    old.sort(function (a, b) { return (q[a.id].last < q[b.id].last ? -1 : q[a.id].last > q[b.id].last ? 1 : 0) || (a.id < b.id ? -1 : 1); });
+    function ids(a) { return a.map(function (x) { return x.id; }); }
+    return { due: ids(due), fresh: fresh, old: ids(old) }; // old=言えてから7日たったもの
+  }
+  // 今日の正誤 n 文。復習は半分まで(新しい文が足りなければ、もっと)。新しい文は、全部の時代から同じ割合で。
+  // 共通テストまでは lv:k だけ。1/18 からは lv:w を先に、足りなければ k の残り。それでも足りなければ、7日より前に言えた文をもう一度
+  L.tfPick = function (ctx, n) {
+    if (n <= 0 || !(ctx.tf || []).length) return [];
+    var p = splitPool(ctx, ctx.tf), w = ctx.today >= D.W_START, i, pos = {}, out;
+    if (L.isEve(ctx.today)) p.fresh = p.old = []; // 試験の前日は、復習だけ
+    var lv = function (v) { return p.fresh.filter(function (x) { return (x.lv === 'w') === (v === 'w'); }).map(function (x) { return x.id; }); };
+    var a = w ? lv('w') : lv('k'), b = w ? lv('k') : [];
+    var nd = Math.min(p.due.length, Math.max(Math.floor(n / 2), n - a.length - b.length));
+    out = p.due.slice(0, nd);
+    function spread(list, m) { m = Math.min(list.length, m); for (i = 0; i < m; i++) out.push(list[Math.floor(i * list.length / m)]); }
+    spread(a, n - out.length); spread(b, n - out.length); out = out.concat(p.old.slice(0, Math.max(0, n - out.length)));
+    ctx.tf.forEach(function (x, j) { pos[x.id] = j; });
+    return out.sort(function (x, y) { return pos[x] - pos[y]; }); // 近い時代の文どうしが組になる
+  };
+  // 出す形。共通テストまでは2文ずつ(正誤の組合せ)。1/18 からは 2文・1文・1文 のくり返し。余りは1文
+  L.tfGroups = function (ids, today) {
+    var out = [], i = 0, k = 0, n;
+    while (i < ids.length) { n = today >= D.W_START && k % 3 ? 1 : 2; out.push(ids.slice(i, i + n)); i += n; k++; }
+    return out;
+  };
+  L.tfSecs = function (n, today) {
+    var a = [], i; for (i = 0; i < n; i++) a.push(i);
+    return L.tfGroups(a, today).reduce(function (s, g) { return s + (g.length === 2 ? TF_SEC_PAIR : TF_SEC_ONE); }, 0);
+  };
+  // 試験の前日の100問に、正誤をかかる時間の分(12秒=1問)で数える。tasks の分は askCount が1文=1問で数えるので、残りの差だけ返す
+  function eveTf(step, tasks, today) {
+    var n = tasks.reduce(function (a, t) { return a + (t.type === 'tf' ? t.n : 0); }, 0);
+    return Math.ceil(L.tfSecs((step.tf || 0) + n, today) / SEC_PER_Q) - n;
+  }
+  L.TF_CHOICES = [{ text: 'a 正・b 正', v: [true, true] }, { text: 'a 正・b 誤', v: [true, false] }, { text: 'a 誤・b 正', v: [false, true] }, { text: 'a 誤・b 誤', v: [false, false] }];
+  L.tfJudge = function (items, v) { return items.map(function (x, i) { return !!x.a === v[i]; }); };
+  // その日の「置きかえ」の量。正誤と史料の復習にかかる時間と同じだけ、一問一答を減らす(1日の合計を増やさない)。
+  // {tf:正誤の文の数, shr:史料の復習の数, rev:復習の上限, cutO:★3の見直し・cutR:周の続き・cutX:×だけ から引く数}。mode は dayTarget の mode
+  L.extraPlan = function (ctx, ph, mode) {
+    var T = ctx.today, r = { tf: 0, shr: 0, rev: L.reviewMax(T, ph || { name: 'r1' }), cutO: 0, cutR: 0, cutX: 0 }, eve = L.isEve(T), r1 = !ph || ph.name === 'r1';
+    if (T < TF_FROM || (ph && ph.rest)) return r;
+    r.tf = L.tfPick(ctx, eve ? TF_EVE : TF_DAY).length;
+    if (eve) return r; // 前日は合計100問の中に入れる
+    if (T >= D.W_START) r.shr = Math.min(SH_REV_MAX, splitPool(ctx, ctx.shiryo).due.length);
+    var need = function () { return Math.ceil((L.tfSecs(r.tf, T) + r.shr * SH_REV_SEC) / SEC_PER_Q); };
+    var base = Math.min(L.reviewCap(T), ctx.dueAll == null ? (ctx.dueItems || []).length : ctx.dueAll), half = Math.floor(base / 2), once = ph && ph.name === 'waseda' ? L.onceItems(ctx, ONCE_DAY).length : 0;
+    var q = need();
+    if (!q) return r;
+    if (mode === 'x') { // ×だけの日:復習に出さなかった分は「×だけ」に回るので、そちらから引く
+      var x0 = Math.max(0, Math.min(DAY_Q_MAX, sumN(L.xGroups(ctx, null)) - base));
+      if (x0 >= q) r.cutX = q; else { r.cutX = 9999; r.rev = base - Math.min(half, q - x0); }
+      return r;
+    }
+    if (r1) while (r.tf > 0 && need() > half) r.tf -= 2; // 1周目は授業の直後の問題を減らさない。復習と置きかえられる分だけ
+    if (r.tf < 0) r.tf = 0;
+    // 復習から引く(早稲田期は3分の1、ほかは半分までは残す)。★3の見直しと周の続きは、減らしても後の日に回るだけなので後
+    var most = ph && ph.name === 'waseda' ? base - Math.ceil(base / 3) : half;
+    q = need(); r.rev = base - Math.min(most, q); q -= Math.min(most, q);
+    if (r1 || !q) return r;
+    r.cutO = Math.min(q, once); q -= r.cutO;
+    r.cutR = q; return r;
+  };
+  function exOf(ctx, ph, mode) { return ((ctx.progress || {}).step || {}).ex || L.extraPlan(ctx, ph, mode); }
+  function extraTasks(ctx, tasks, ex) {
+    var step = ctx.progress.step || {}, T = ctx.today, ids = L.tfPick(ctx, (ex.tf || 0) - (step.tf || 0));
+    if (ids.length) tasks.push({ key: 'tf', type: 'tf', ids: ids, n: ids.length, secs: L.tfSecs(ids.length, T) });
+    if (T < D.W_START || L.isEve(T)) return;
+    var p = splitPool(ctx, ctx.shiryo);
+    p.due.slice(0, Math.max(0, (ex.shr || 0) - (step.shR || 0))).forEach(function (id) { tasks.push({ key: 'sh:' + id, type: 'shiryo', id: id, rev: true, secs: SH_REV_SEC }); });
+    if (!step.shN && p.fresh.length) tasks.push({ key: 'sh:' + p.fresh[0].id, type: 'shiryo', id: p.fresh[0].id, rev: false, secs: SH_SEC });
+    var nz = L.nazeNext(ctx); if (nz) tasks.push({ key: 'nz:' + nz.id, type: 'naze', id: nz.id, regrade: nz.regrade, secs: nz.regrade ? 60 : NZ_SEC });
+  }
+  // 史料の問い1つの採点。選ぶ問いは文字が同じか、書く問いは早稲田の水準(ひらがな・誤字は不可)
+  L.shiryoGrade = function (q, input) {
+    if ((q.ch || []).length) return String(input || '') === String(q.a);
+    return [q.a].concat(q.alt || []).some(function (a) { return L.gradeOne(input, a, '', 'waseda') === 1; });
+  };
+  // 史料の本文を、ふりがな(yomi=[[語,よみ]]、最初の1回だけ)で区切る。返り値 [{t,r?}]
+  L.shiryoText = function (text, yomi) {
+    var f = []; (yomi || []).forEach(function (y) { var p = y && y[0] && y[1] ? text.indexOf(y[0]) : -1; if (p >= 0) f.push([p, y[0].length, y[1]]); });
+    return L.furiSplit(text, 0, f);
+  };
+  /* 50字の「なぜ」。flow.q[id] = {ok,ng,due:null,last,done, tries:[{at,date,text,score,pass,pending,…}]} */
+  L.nazeOpen = function (c) { return !!c && !c.done && !((c.tries || []).slice(-1)[0] || {}).pending; }; // 1回落ちて、書き直しが残っている
+  L.nazeNext = function (ctx) {
+    var q = flowQ(ctx), ls = L.learnedSecs(ctx.nen, ctx.progress.lessonDone || 0), last = '', re = null, open = null, fresh = null;
+    (ctx.naze || []).forEach(function (x) {
+      var c = q[x.id], tr = (c && c.tries) || [], e = tr[tr.length - 1];
+      if (!c) { if (!fresh && ls[x.sec]) fresh = x; return; }
+      if (tr[0] && tr[0].date > last) last = tr[0].date;
+      if (e && e.pending) { if (e.date !== ctx.today && !ctx.noJudge && !((ctx.progress.step || {}).done || {})['nz:' + x.id]) re = re || x; } else if (!c.done) open = open || x;
+    });
+    if (re) return { id: re.id, regrade: true };
+    if (open) return { id: open.id, regrade: false };
+    return fresh && (!last || L.diffDays(last, ctx.today) >= NZ_EVERY) ? { id: fresh.id, regrade: false } : null; // 2日に1題
+  };
+  L.nazeLen = function (s) { return String(s || '').replace(/\s/g, '').length; };
+  // 白紙の全文と同じ採点(judgePrompt・parseJudge)に渡す形
+  L.nazeTopic = function (n) { return { title: n.kind, prompt: n.q, model: n.model, terms: [], order: [], links: [], why: { q: n.q, points: n.keys.map(function (k) { return k.k; }) } }; };
+  // 要素60点(語が書いてあれば満点、AI だけが認めた時は半分)+説明40点(AI)-誤り1つ5点。80点以上・要素がどれも抜けていない・説明の3分の2以上で合格
+  L.nazeGrade = function (n, text, judge) {
+    var tx = L.normText(text), K = n.keys.length, el = 0, okN = 0, miss = [];
+    var keys = n.keys.map(function (k, i) {
+      var hit = (k.any || []).some(function (a) { var x = L.normText(a); return x && tx.indexOf(x) >= 0; }), ai = !!(judge && judge.why[i]);
+      el += hit ? 1 : ai ? 0.5 : 0; if (ai) okN++; if (!hit && !ai) miss.push(k.k);
+      return { k: k.k, hit: hit, ai: ai };
+    });
+    var wrongs = judge ? judge.wrongs : [], prov = Math.round(60 * el / K), sc = Math.max(0, Math.round(60 * el / K + 40 * okN / K - 5 * wrongs.length)), over = L.nazeLen(text) > n.max;
+    return { pending: !judge, provisional: prov, score: judge ? sc : null, pass: !!judge && !over && sc >= 80 && !miss.length && okN * 3 >= K * 2, keys: keys, miss: miss, wrongs: wrongs, over: over };
+  };
+  // 1回分を記録する。合格か2回目で終わり(done)。採点待ちは、あとで regrade=true で同じ回を書きかえる
+  L.nazeRecord = function (flow, id, t, regrade) {
+    var f = flowCopy(flow), c = {}, k, tr; for (k in f.q[id] || {}) c[k] = f.q[id][k];
+    tr = (c.tries || []).slice(); if (regrade) tr.pop(); tr.push(t);
+    c.tries = tr; c.last = t.date; c.due = null; c.ok = tr.filter(function (x) { return x.pass; }).length; c.ng = tr.filter(function (x) { return !x.pass && !x.pending; }).length;
+    c.done = !t.pending && (t.pass || regrade || tr.length >= 2);
+    f.q[id] = c; return f;
+  };
+  /* テーマの並べ替え(tema_sort):世紀のデータと同じ形にして、今の並べ替えの画面と記録を使う */
+  L.temaCents = function (list) {
+    return (list || []).map(function (t) {
+      var ev = t.items.map(function (x, i) { return { id: t.id + 'e' + (i + 1), y: x.y, yt: x.yt, w: x.w, d: x.d }; });
+      return { id: 'tm_' + t.id, label: 'テーマ「' + t.title + '」', tema: 1, events: ev, sorts: [{ id: t.id, tema: 1, items: ev.map(function (e) { return e.id; }) }], causes: [] };
+    });
+  };
+  L.temaFresh = function (ctx) { var q = flowQ(ctx); return (ctx.tema || []).map(function (c) { return c.sorts[0].id; }).filter(function (id) { return !q[id]; }); };
+  // 2周目・早稲田期の「区切りの世紀」:並べ替えが3問以上ある時、1問をテーマの並べ替えと取りかえる(出す数は同じ)。skip=先に使った数
+  L.roundSorts = function (ctx, key, cid, skip) {
+    var c = (ctx.centuries || []).filter(function (x) { return x.id === cid; })[0], ids = ((c && c.sorts) || []).map(function (x) { return x.id; }), t = L.temaFresh(ctx)[skip || 0];
+    if (!t || ids.length < 3) return null;
+    if (key === '2') ids.pop(); else ids.shift();
+    return ids.concat(t);
+  };
+  // 並べ替えで画面に出す文。説明文に、時期・順番・ほかの出来事の名が出てしまうものは、出来事の名のまま
+  var RE_WHEN = /[0-9０-９]|[一二三四五六七八九十百]+(年|世紀|代|度|回|次)|時代|翌|のち|あと|後に|その後|再び|再開|続いて|以前|(大化|大宝|和銅|養老|天平|延暦|承和|延喜|延久|保元|平治|治承|承久|貞永|文永|弘安|永仁|建武|応永|正長|永享|嘉吉|応仁|天文|天正|文禄|慶長|元和|寛永|慶安|元禄|正徳|享保|天明|寛政|文政|天保|嘉永|安政|文久|慶応|明治|大正|昭和|平成|令和)/;
+  L.sortShow = function (ev) {
+    var t = ev.map(function (e, i) {
+      var d = String(e.d || ''), n = L.normText(d);
+      if (!d || RE_WHEN.test(d.normalize('NFKC'))) return e.w;
+      var hit = ev.some(function (o, j) { return j !== i && String(o.w).split(/[・、のがにを()()]/).concat(o.w).some(function (p) { p = L.normText(p); return p.length >= 3 && n.indexOf(p) >= 0; }); });
+      return hit ? e.w : d;
+    });
+    return t.map(function (x, i) { return t.indexOf(x) !== i || t.lastIndexOf(x) !== i ? ev[i].w : x; });
+  };
+  /* 用語の確認(前の「8割チェック」):習った範囲の★3・★2の全部から。正誤8文と、解いたことのある史料の問い2つを混ぜて、合わせて n 問 */
+  L.pickCheck = function (ctx, n, rnd) {
+    var terms = [], q = flowQ(ctx), up = ctx.progress.lessonDone || 0, ls = L.learnedSecs(ctx.nen, up), sh = [];
+    (ctx.lessons || []).forEach(function (l) { if (l.no <= up) (l.ids || []).forEach(function (id) { var e = ctx.info[id]; if (e && e.v) e.v.forEach(function (v, i) { if (v >= 2 && !(e.x && e.x[i])) terms.push(L.blankKey(id, i)); }); }); });
+    (ctx.shiryo || []).forEach(function (s) { if (q[s.id]) s.qs.forEach(function (x, i) { sh.push('sh:' + s.id + ':' + i); }); });
+    var tf = L.shuffle((ctx.tf || []).filter(function (x) { return ls[x.sec]; }), rnd).slice(0, 8).map(function (x) { return 'tf:' + x.id; }), s2 = L.shuffle(sh, rnd).slice(0, 2);
+    return L.shuffle(terms, rnd).slice(0, Math.max(0, n - tf.length - s2.length)).concat(tf, s2);
+  };
+  /* ---------- 12/24 小さい改善 ---------- */
+  // 今日、全文の白紙(区切りの白紙)に手をつけた題
+  L.fullToday = function (pg, today) {
+    var m = {}, id, h = pg.hakushi || {}; for (id in h) if ((h[id].tries || []).some(function (t) { return t.date === today && t.rd && !t.free; })) m[id] = 1; return m;
+  };
+  // 2周目は90問ごとに休憩(次のまとまりがある時だけ)
+  function withBreaks(tasks, cum, done) {
+    var out = [], put = {};
+    tasks.forEach(function (t) {
+      if (t.type !== 'hist' && t.type !== 'rgroup') { out.push(t); return; }
+      var k = Math.floor(cum / BREAK_Q), key = 'rbreak:' + k;
+      if (k > 0 && !done[key] && !put[key]) { put[key] = 1; out.push({ key: key, type: 'break', rn: k * BREAK_Q }); }
+      out.push(t); cum += t.n;
+    });
+    return out;
+  }
+  // 見込み時間に足す分:白紙・休憩・解き直し(言えなかった問題をもう一度)。rate=言えなかった割合
+  L.estimateMore = function (q, rate) {
+    var s = 0; rate = rate == null ? 0.3 : rate;
+    q.tasks.forEach(function (t) {
+      if (t.type === 'hakushi') s += t.round ? 900 : 300;
+      else if (t.type === 'break') s += 450;
+      else if (['quiz', 'review', 'rgroup', 'xgroup', 'hist', 'once'].indexOf(t.type) >= 0) s += (t.type === 'quiz' ? t.ids.length : t.n) * SEC_PER_Q * rate;
+    });
+    return Math.round(s);
+  };
+  // 今日言えなかったままの問題(新しい順でなく×の多い順)。skip=もう一度やって言えた問題の id
+  L.todayWrong = function (cards, info, today, max, skip) {
+    var by = {}, k, c, s; skip = skip || [];
+    for (k in cards) {
+      c = cards[k]; if (!c || c.last !== today || !(c.ng > 0) || c.streak || c.done) continue;
+      s = L.splitKey(k); if (!info[s.id] || skip.indexOf(s.id) >= 0) continue;
+      if (!by[s.id]) by[s.id] = { id: s.id, ask: [], ng: 0 }; by[s.id].ask.push(s.i); by[s.id].ng += c.ng;
+    }
+    return Object.keys(by).map(function (i) { return by[i]; }).sort(function (a, b) { return (b.ng - a.ng) || (a.id < b.id ? -1 : 1); })
+      .slice(0, max || 20).map(function (x) { return { id: x.id, ask: x.ask.sort(function (a, b) { return a - b; }) }; });
+  };
+  // 「今日はおしまい」に出す行
+  L.endLines = function (ctx, ph) {
+    var st = ctx.progress.step || {}, r = [];
+    if (st.q) r.push('今日解いた一問一答 ' + st.q + '問・正答率 ' + Math.round(100 * (st.ok || 0) / st.q) + '%');
+    if (ph.name === 'r1') r.push('1周目の残り ' + Math.max(0, ctx.lessons.length - (ctx.progress.lessonDone || 0)) + '本');
+    else if (ph.round) r.push((ph.round === '2' ? '2周目' : '早稲田期') + 'の残り ' + L.roundRemaining(ctx, ph.round) + '問');
+    else r.push('×の残り ' + sumN(L.xGroups(ctx, null)) + '問');
+    if (ctx.today < D.KYOTSU[0]) r.push('共通テストまで あと' + L.diffDays(ctx.today, D.KYOTSU[0]) + '日');
+    if (ctx.today < D.EXAM) r.push('早稲田教育まで あと' + L.diffDays(ctx.today, D.EXAM) + '日');
+    return r;
+  };
+  L.lateR1 = function (today, ph) { return ph.name === 'r1' && today >= D.HIST_FROM; }; // 1/10 を過ぎて1周目が残っている
+  L.solveTip = function (kind) {
+    return kind === 'tf' ? '解き方:まず時期で切る。次に人物、最後に制度の中身を見る。' : '解き方:まず時期で切る。次に、原因と結果の向きが合うかを見る。';
+  };
+  L.VIDEO_PLACE = '日本史\\復習動画';
+
+  // play=true(アプリの中で再生できる版)の時は、スマホでも見られることを添える。XS 版は今までどおりファイル名の案内だけ
+  L.videoLabel = function (v, title, min, file, play) {
+    if (play) return { big: '復習動画 ' + v + (title ? ' ' + title : ''), sub: (min ? '約' + min + '分・' : '') + 'ここで再生(スマホでも見られます)。PCでは「' + L.VIDEO_PLACE + '」' + (file ? 'の ' + file : '') };
     return { big: '復習動画 ' + v + (title ? ' ' + title : ''), sub: ['PCで', min ? '約' + min + '分' : '', file || ''].filter(Boolean).join('・') };
   };
+  // 動画の再生(場所・続きから・キー)
+  L.videoSrc = function (v, urls) { return /^\d\d$/.test(String(v)) ? (urls || {})[v] || 'v/' + v + '.mp4' : ''; }; // urls=index.json の vurl(素材置き場の場所)
+  L.VIDEO_RATES = [1, 1.25, 1.5, 1.75, 2]; // 声はもともと1.25倍で入っているので、初めは1
+  L.videoResume = function (pos, dur) { return pos > 5 && (!dur || pos < dur - 10) ? pos : 0; }; // 始めの5秒・終わりの10秒は、最初から
+  L.videoSeek = function (t, d, dur) { return Math.max(0, Math.min(dur || 1e9, (t || 0) + d)); };
+  L.videoKey = function (e) { // 空白=再生/止める、←→=10秒。Ctrl などと一緒の時は使わない
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return '';
+    return { ' ': 'toggle', ArrowLeft: 'back', ArrowRight: 'fwd', Escape: 'close' }[e.key] || '';
+  };
+  L.VIDEO_SIZE = '1本 約7〜11MB。Wi-Fi がおすすめ';
+  // 動画の url の受け取り。getUrl(番号) は約束を返す。画面を離れた・別の動画へ移った後に届いた url は使わない。
+  // 同時には1つだけ呼ぶ(XS.videoUrl は、後から届いた動画が前の url を消すため)。待っている間に移ったら、最後の1つだけ呼ぶ
+  L.videoGate = function (getUrl) {
+    var cur = 0, busy = false, wait = null;
+    function run(job) {
+      var p; busy = true;
+      function end(fn) { busy = false; var w = wait; wait = null; if (job.n === cur) fn(); else if (w && w.n === cur) run(w); }
+      function ng(e) { end(function () { job.ng(e); }); }
+      try { p = getUrl(job.v); } catch (e) { ng(e); return; }
+      p.then(function (u) { if (typeof u === 'string' && u) end(function () { job.ok(u); }); else ng(new Error('動画の場所が分かりません')); }, ng);
+    }
+    return {
+      open: function (v, ok, ng) { var job = { n: ++cur, v: v, ok: ok, ng: ng }; if (busy) { wait = job; return 'wait'; } run(job); return 'run'; },
+      close: function () { cur++; wait = null; }
+    };
+  };
+  // play() が断られた時:bad=ファイルが読めない、ignore=すぐ止めただけ、retry=もう一度押してもらう
+  L.videoPlayErr = function (e, broken) { return broken ? 'bad' : e && e.name === 'AbortError' ? 'ignore' : 'retry'; };
+  L.videoErrText = function (e) { var m = e && typeof e.message === 'string' ? e.message : ''; return /[ぁ-んァ-ヶ一-龠]/.test(m) ? m.replace(/。?$/, '。') : '動画を開けませんでした(電波が悪いか、まだ入っていません)。'; };
+  // 別の端末で進んだ記録を、今すぐ受け取ってよいか。受け取らずに次の保存をすると、別の端末の分が消える。
+  // 一問一答・白紙・正誤・史料・「なぜ」・動画の途中でも受け取る(画面は変えず、記録だけ合わせる)。待つのは、ほかの欄に字を入れている間だけ
+  L.takeRemote = function (o) { return !!(o.session || o.writing || o.extra || !o.typing); };
+  // 届いた進み(remote)に、この端末の途中のものを重ねる。o.session=一問一答の途中 / o.test=章テスト・用語の確認の途中(どちらも同じ日の時だけ)。
+  // 返り値 {p, more}。more=この端末にしか無い単元があった(保存し直す)
+  L.mergeProgress = function (local, remote, o) {
+    var p = L.normProgress(cp(remote)), ld = (local.step || {}).date || '', n = p.touched.length;
+    (local.touched || []).forEach(function (t) { if (p.touched.indexOf(t) < 0) p.touched.push(t); });
+    if (ld > (p.step.date || '')) p.step = cp(local.step); // 前の日の画面から届いた時は、今日の分を残す
+    if (ld === p.step.date) { if (o && o.session) p.step.session = cp(o.session); if (o && o.test) p.step.test = cp(o.test); }
+    return { p: p, more: p.touched.length > n };
+  };
+  // 届いた単元のカード(remote)に合わせる。この画面で答えた問題(mine)だけは、新しい方(u)を採る。返り値 {doc, up}。up=こちらの方が新しい物があった(保存し直す)
+  L.mergeCards = function (local, remote, mine) {
+    var d = cp(remote || {}), up = false;
+    Object.keys(local || {}).forEach(function (k) {
+      if (k === '_t' || !(mine || {})[k] || (d[k] && (d[k].u || 0) > (local[k].u || 0))) return;
+      if (JSON.stringify(d[k]) !== JSON.stringify(local[k])) { d[k] = cp(local[k]); up = true; }
+    });
+    return { doc: d, up: up };
+  };
+  L.fmtSec = function (s) { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2); };
   return L;
 });
 
@@ -2276,7 +2633,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   }
 
   /* ---------- 状態 ---------- */
-  var plan = L.normPlan(null), progress = null, cardDocs = {}, hak = {};
+  var plan = L.normPlan(null), progress = null, cardDocs = {}, hak = {}, myCards = {}; // myCards = この画面で答えた空欄
   var tab = 'today', S = null, view = null, writing = null;
   var memoDocs = {}, memoFail = {}, memoDirty = null, memoTimer = null, memoComposing = false, memoOpen = false, memoAll = false;
   var keys = loadKeys(), capture = null, keyMsg = '';
@@ -2292,23 +2649,27 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (st.date === t) return;
     var tg = L.dailyTarget({ plan: plan, total: lessonsList().length, lessonDone: progress.lessonDone, today: t });
     var seen = {}; Object.keys(st.videoSeen || {}).forEach(function (n) { if (+n > progress.lessonDone) seen[n] = 1; });
-    progress.step = { date: t, target: tg.target, startLesson: progress.lessonDone, done: {}, videoSeen: seen, session: null, q: 0, ok: 0, minutes: 0, behind: tg.behind, finish: tg.finish, force: false };
+    progress.step = { date: t, target: tg.target, startLesson: progress.lessonDone, done: {}, videoSeen: seen, session: null, test: st.test || null, q: 0, ok: 0, minutes: 0, behind: tg.behind, finish: tg.finish, force: false };
   }
   function allCards() { var m = {}, t, k; for (t in cardDocs) for (k in cardDocs[t]) if (k !== '_t') m[k] = cardDocs[t][k]; return m; }
   function getCard(key) { var d = cardDocs[L.unitOf(L.splitKey(key).id)]; return d ? d[key] : null; }
   function recordCard(key, ok) {
     var t = L.unitOf(L.splitKey(key).id), d = cardDocs[t] || (cardDocs[t] = {});
-    d[key] = L.applyAnswer(d[key], ok, today()); d[key].u = Date.now(); // u = 最後に変えた時刻(XS 版との突き合わせ用)
+    d[key] = L.applyAnswer(d[key], ok, today()); d[key].u = Date.now(); myCards[key] = 1; // u = 最後に変えた時刻(XS 版との突き合わせ用)
     if (progress.touched.indexOf(t) < 0) progress.touched.push(t);
     Store.save('cards/' + t, d);
   }
-  function dueItems() { // データに無い問題(出題しないことにした問題など)の復習は出さない
-    var all = allCards(), m = {}, k; for (k in all) if (info[L.splitKey(k).id]) m[k] = all[k];
-    var mx = L.reviewMax(today(), phaseNow()); return mx ? L.dueItems(m, today(), mx) : [];
+  function dueCards() { // データに無い問題(出題しないことにした問題など)の復習は出さない
+    var all = allCards(), m = {}, k; for (k in all) if (info[L.splitKey(k).id]) m[k] = all[k]; return m;
+  }
+  function dueTotal() { return L.dueItems(dueCards(), today(), 1e6).length; } // 期限の来たもの全部(上限なし)
+  function dueItems() {
+    var ph = phaseNow(), ex = progress.step.ex, mx = ex && ex.rev != null ? ex.rev : L.reviewMax(today(), ph);
+    return mx ? L.dueItems(dueCards(), today(), mx, L.lateR1(today(), ph) ? function (id) { return info[id].star; } : null) : [];
   }
   function makeCtx() {
     return { today: today(), plan: plan, progress: progress, lessons: lessonsList(), info: info, topics: INDEX.topics, centuries: INDEX.centuries || [], dueItems: dueItems(), cards: allCards(), phase: phaseNow(),
-      vorder: INDEX.vorder, vlen: INDEX.vlen || {}, nen: nenList() };
+      vorder: INDEX.vorder, vlen: INDEX.vlen || {}, nen: nenList(), dueAll: dueTotal(), tf: INDEX.tf || [], shiryo: INDEX.shiryo || [], naze: INDEX.naze || [], tema: temaList(), noJudge: !!XSV };
   }
   // 2周目以降:その日の始めに1日の量を決めて step に残す。周の残りが空になったら周を終える
   function ensureRoundDay() {
@@ -2324,6 +2685,12 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     }
     if (changed) saveProgress();
   }
+  // 1/6 から:正誤・史料の復習と置きかえる一問一答の数を、その日の始めに決めて step.ex に残す
+  function ensureExtra() {
+    var st = progress.step, ph = phaseNow();
+    if (st.ex || ph.rest || today() < L.TF_FROM) return;
+    st.ex = L.extraPlan(makeCtx(), ph, L.isStudyPhase(ph) ? st.rMode : 'round'); saveProgress();
+  }
   // 1周目:全文での不合格でついた「翌日にもう一度」を外し、新しい形(穴埋め+並べ替え)でやり直せるようにする
   function ensureLight() {
     if (phaseNow().name !== 'r1') return;
@@ -2333,12 +2700,12 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     var st = progress.step, v = L.vidStart(progress.vid, st.date === today() && st.startLesson != null ? st.startLesson : progress.lessonDone, today(), Date.now());
     if (v) { progress.vid = v; saveProgress(); }
   }
-  function queue() { ensureDay(); ensureVid(); ensureLight(); ensureRoundDay(); return L.buildQueue(makeCtx()); }
+  function queue() { ensureDay(); ensureVid(); ensureLight(); ensureRoundDay(); ensureExtra(); return L.buildQueue(makeCtx()); }
   function updateDaily() {
     var st = progress.step, hs = [], id;
     for (id in progress.hakushi) (progress.hakushi[id].tries || []).forEach(function (t) { if (t.date === st.date) hs.push({ id: id, score: t.score, pass: !!t.pass }); });
     var ph = phaseNow();
-    Store.save('daily/' + st.date, { lessons: progress.lessonDone - st.startLesson, q: st.q, ok: st.ok, minutes: Math.round(st.minutes), hakushi: hs, flow: { q: st.flowq || 0, ok: st.flowok || 0 }, phase: ph.name, roundUpTo: L.roundUpTo(ph, progress), vid: L.vidToday(progress.vid, st.date), updated: new Date().toISOString() });
+    Store.save('daily/' + st.date, { lessons: progress.lessonDone - st.startLesson, q: st.q, ok: st.ok, minutes: Math.round(st.minutes), hakushi: hs, flow: { q: st.flowq || 0, ok: st.flowok || 0 }, phase: ph.name, roundUpTo: L.roundUpTo(ph, progress), ex: { tf: [st.tf || 0, st.tfok || 0], sh: [(st.shN || 0) + (st.shR || 0), st.shok || 0], nz: [st.nzN || 0, st.nzok || 0] }, vid: L.vidToday(progress.vid, st.date), updated: new Date().toISOString() });
   }
 
   /* ---------- 問題の表示 ---------- */
@@ -2420,20 +2787,22 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   function sessionToSave() {
     return { key: S.key, kind: S.kind, no: S.no, ch: S.ch, items: S.items.map(function (x) { return [x.id, x.ask]; }), pos: S.pos, phase: S.phase, retry: S.retry.map(function (x) { return [x.id, x.ask]; }), res: S.res, owner: S.owner, meta: S.meta || null };
   }
+  function sameDay() { return !S.day || S.day === progress.step.date; } // 途中で日が変わり、別の端末が先に新しい日を始めた時は false
   function persistSession() {
     if (S.owner !== 'today') return;
-    progress.step.session = sessionToSave(); saveProgress();
+    if (sameDay()) progress.step.session = sessionToSave();
+    saveProgress();
   }
   async function startSession(o) { // o:{key,kind,no,items:[{id,ask}],owner,meta}
     await loadUnits(o.items.map(function (x) { return x.id; }));
-    S = { key: o.key, kind: o.kind, no: o.no, ch: o.ch, owner: o.owner, meta: o.meta || null, items: o.items, pos: 0, phase: 'main', retry: [], res: {}, revealed: false, pick: {}, typed: '', started: Date.now(), undo: [] };
+    S = { day: progress.step.date, key: o.key, kind: o.kind, no: o.no, ch: o.ch, owner: o.owner, meta: o.meta || null, items: o.items, pos: 0, phase: 'main', retry: [], res: {}, revealed: false, pick: {}, typed: '', started: Date.now(), undo: [] };
     persistSession(); render();
   }
   async function resumeSession() {
     var sv = progress.step.session; if (!sv) return;
     var items = sv.items.map(function (x) { return { id: x[0], ask: x[1] }; }), retry = (sv.retry || []).map(function (x) { return { id: x[0], ask: x[1] }; });
     try { await loadUnits(items.map(function (x) { return x.id; })); } catch (e) { return; }
-    S = { key: sv.key, kind: sv.kind, no: sv.no, ch: sv.ch, owner: 'today', meta: sv.meta || null, items: items, pos: sv.pos, phase: sv.phase, retry: retry, res: sv.res || {}, revealed: false, pick: {}, typed: '', started: Date.now(), undo: [] };
+    S = { day: progress.step.date, key: sv.key, kind: sv.kind, no: sv.no, ch: sv.ch, owner: 'today', meta: sv.meta || null, items: items, pos: sv.pos, phase: sv.phase, retry: retry, res: sv.res || {}, revealed: false, pick: {}, typed: '', started: Date.now(), undo: [] };
   }
   function cur() { var list = S.phase === 'main' ? S.items : S.retry; return list[S.pos]; }
   function advance() {
@@ -2470,6 +2839,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (!sess || !sess.undo || !sess.undo.length) return;
     var snap = sess.undo.pop();
     if (!S) { S = sess; view = null; }
+    Object.keys(snap.cards || {}).forEach(function (k) { delete myCards[k]; });
     L.cardsRestore(cardDocs, snap.cards).forEach(function (u) { Store.save('cards/' + u, cardDocs[u]); });
     if (snap.prog) L.progRestore(progress, snap.prog);
     if (snap.vq) { progress.vid = L.vidStat(progress.vid, snap.vq.date, snap.vq.sid, -1, -snap.vq.ok); saveProgress(); }
@@ -2479,7 +2849,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   }
   function finishSession() {
     var keys = Object.keys(S.res), ok = keys.filter(function (k) { return S.res[k] === 1; }).length, n = keys.length;
-    var rate = n ? ok / n : 0, mark = L.markFromRate(rate), st = progress.step, text;
+    var rate = n ? ok / n : 0, mark = L.markFromRate(rate), st = sameDay() ? progress.step : { done: {} }, text; // 前の日の分は、今日の量に数えない
     if (S.kind === 'lesson') {
       progress.lessons[S.no] = { doneAt: today(), mark: mark, rate: Math.round(rate * 100), q: n, u: Date.now() };
       progress.lessonDone = Math.max(progress.lessonDone, S.no);
@@ -2496,8 +2866,12 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       if (S.kind === 'hist') { st.hDone = (st.hDone || 0) + S.items.length; st.rDone = (st.rDone || 0) + S.items.length; } else st.oDone = (st.oDone || 0) + S.items.length;
       st.minutes += n * L.SEC_PER_Q / 60; text = (S.kind === 'hist' ? '歴史総合 ' : '★3の見直し ') + ok + '/' + n + ' 言えた';
     }
+    else if (S.kind === 'again') { // 今日の×だけ(押した時だけ)。言えた問題は、今日はもう出さない
+      st.ag = (st.ag || []).concat(S.items.filter(function (x) { return x.ask.every(function (i) { return S.res[L.blankKey(x.id, i)] === 1; }); }).map(function (x) { return x.id; }));
+      st.minutes += n * L.SEC_PER_Q / 60; text = '今日の×だけ ' + ok + '/' + n + ' 言えた';
+    }
     else text = ok + '/' + n + ' 言えた';
-    if (S.owner === 'today') { st.q += n; st.ok += ok; st.session = null; saveProgress(); updateDaily(); }
+    if (S.owner === 'today') { st.q += n; st.ok += ok; if (sameDay()) st.session = null; saveProgress(); updateDaily(); }
     view = { name: 'result', text: text, owner: S.owner, undoS: S }; S = null; render();
   }
   // 2周目・早稲田期のまとまりを終えた時:周の進みと、授業の○△×(mark2 / markw)を残す
@@ -2510,7 +2884,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   }
   function sessionView() {
     var it = cur(), q = qById[it.id], list = S.phase === 'main' ? S.items : S.retry, root = h('div');
-    var title = S.kind === 'lesson' ? S.no + '本目の問題' : S.kind === 'review' ? '復習' : S.kind === 'round' ? S.meta.no + '本目の範囲(' + (S.meta.rk === 'w' ? '早稲田期' : '2周目') + ')' : S.kind === 'xonly' ? '×だけ' : S.kind === 'hist' ? '歴史総合' : S.kind === 'once' ? '★3の見直し' : '一問一答';
+    var title = S.kind === 'lesson' ? S.no + '本目の問題' : S.kind === 'review' ? '復習' : S.kind === 'round' ? S.meta.no + '本目の範囲(' + (S.meta.rk === 'w' ? '早稲田期' : '2周目') + ')' : S.kind === 'xonly' ? '×だけ' : S.kind === 'hist' ? '歴史総合' : S.kind === 'once' ? '★3の見直し' : S.kind === 'again' ? '今日の×だけ' : '一問一答';
     root.appendChild(h('p', { class: 'kicker', text: title + (S.phase === 'retry' ? '(言えなかった問題をもう一度)' : '') + '  ' + (S.pos + 1) + ' / ' + list.length }));
     var c = h('div', { class: 'card' }), hd = qHead(it.id, q, it.ask, { kind: S.kind, prevId: S.phase === 'main' && S.pos > 0 ? list[S.pos - 1].id : null });
     if (hd) c.appendChild(hd);
@@ -2586,7 +2960,24 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   }
 
   /* ---------- 章のテスト(文字入力・プログラムが採点) ---------- */
+  // 途中で閉じた章テスト・用語の確認の続き(step.test に、1問ごとに残す)
+  function testSave(kind, ch) { var t = progress.step && progress.step.test; return t && t.kind === kind && (kind !== 'ctest' || t.ch === ch) && t.keys && t.pos < t.keys.length ? t : null; }
+  function testToSave() { return { kind: S.kind, ch: S.ch == null ? null : S.ch, keys: S.keys, pos: S.pos, ans: S.ans }; }
+  function saveTest() { progress.step.test = S.done ? null : testToSave(); saveProgress(); }
+  function isTerm(k) { return !/^(tf|sh):/.test(k); }
+  function testItem(k) { // 問題の種類ごとの中身。データから消えた時は null
+    var p = k.split(':');
+    if (p[0] === 'tf' && p.length === 2) { var x = tfById(p[1]); return x ? { kind: 'tf', x: x } : null; }
+    if (p[0] === 'sh' && p.length === 3) { var s = shById(p[1]); return s && s.qs[+p[2]] ? { kind: 'sh', x: s, q: s.qs[+p[2]] } : null; }
+    var sp = L.splitKey(k), q = qById[sp.id]; return q && q.b[sp.i] ? { kind: 'q', id: sp.id, i: sp.i, q: q, b: q.b[sp.i] } : null;
+  }
+  async function resumeTest(sv) {
+    await loadUnits(sv.keys.filter(function (k) { return isTerm(k) && info[L.splitKey(k).id]; }).map(function (k) { return L.splitKey(k).id; }));
+    if (!sv.keys.every(testItem)) { progress.step.test = null; return false; } // 問題が変わっていたら、最初から
+    S = { kind: sv.kind, owner: 'today', ch: sv.ch, keys: sv.keys, pos: sv.pos, ans: JSON.parse(JSON.stringify(sv.ans || {})), typed: '', done: false }; render(); return true;
+  }
   async function startCTest(ch) {
+    var sv = testSave('ctest', ch); if (sv && await resumeTest(sv)) return;
     var ids = []; lessonsList().forEach(function (l) { if (l.ch === ch) ids = ids.concat(l.ids || []); });
     var idset = {}; ids.forEach(function (i) { idset[i] = 1; });
     var cards = allCards(), keys = Object.keys(cards).filter(function (k) { return idset[L.splitKey(k).id]; });
@@ -2594,24 +2985,30 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (!pick.length) { progress.chTest[ch] = { score: 0, pass: false, at: today(), n: 0 }; progress.step.done['ctest:' + ch] = 1; saveProgress(); render(); return; }
     await loadUnits(pick.map(function (k) { return L.splitKey(k).id; }));
     S = { kind: 'ctest', owner: 'today', ch: ch, keys: pick, pos: 0, ans: {}, typed: '', done: false };
-    render();
+    saveTest(); render();
   }
-  // 8割チェック(02-01):全範囲の言えたことのある空欄から50問を文字入力。早稲田水準で採点
+  // 用語の確認(02-01。前の名は「8割チェック」):習った★3・★2の全部から50問。正誤と史料の問いも混ぜる。早稲田水準で採点
   async function startCheck() {
-    var cards = allCards(), keys = Object.keys(cards);
-    var pick = L.pickTest(cards, keys, L.CHECK_N, Math.random, function (id) { var e = info[id]; return e ? { b: e.x.map(function (x) { return { x: x }; }) } : null; });
+    var sv = testSave('check'); if (sv && await resumeTest(sv)) return;
+    var pick = L.pickCheck(makeCtx(), L.CHECK_N, Math.random);
     if (!pick.length) { progress.checks[L.DATES.CHECK] = { score: 0, pass: false, at: today(), n: 0 }; saveProgress(); render(); return; }
-    await loadUnits(pick.map(function (k) { return L.splitKey(k).id; }));
+    await loadUnits(pick.filter(isTerm).map(function (k) { return L.splitKey(k).id; }));
     S = { kind: 'check', owner: 'today', keys: pick, pos: 0, ans: {}, typed: '', done: false };
-    render();
+    saveTest(); render();
   }
   function ctestView() {
-    var root = h('div'), isCheck = S.kind === 'check', ttl = isCheck ? '8割チェック' : '章のテスト';
+    var root = h('div'), isCheck = S.kind === 'check', ttl = isCheck ? '用語の確認' : '章のテスト';
     var passOf = function (tot) { return isCheck ? L.checkPass(tot, S.keys.length) : L.testPass(tot); };
     if (S.done) {
       var tot = 0, rows = h('table', { class: 't' });
       S.keys.forEach(function (k, i) {
-        var sp = L.splitKey(k), q = qById[sp.id], b = q.b[sp.i], g = S.ans[k].g; tot += g;
+        var ti = testItem(k), g = S.ans[k].g; tot += g;
+        if (ti.kind !== 'q') {
+          var ansT = ti.kind === 'tf' ? (ti.x.a ? '正しい文' : '誤りの文。' + (ti.x.fix || '')) : ti.q.a;
+          rows.appendChild(h('tr', {}, h('td', { text: (i + 1) }), h('td', { class: g === 1 ? 'ok' : 'ng', text: g === 1 ? '○' : '×' }), h('td', { text: (ti.kind === 'tf' ? '「' + ti.x.st + '」 ' : '史料「' + ti.x.title + '」 ') + '答え ' + ansT + (S.ans[k].t ? ' / あなた ' + S.ans[k].t : '') })));
+          return;
+        }
+        var q = ti.q, b = ti.b;
         rows.appendChild(h('tr', {}, h('td', { text: (i + 1) }), h('td', { class: g === 1 ? 'ok' : g > 0 ? '' : 'ng', text: g === 1 ? '○' : g > 0 ? '△' : '×' }), h('td', { text: '答え ' + b.a + (S.ans[k].t ? ' / あなた ' + S.ans[k].t : '') })));
         if (g === 0) L.confusFor(q).forEach(function (x) { rows.appendChild(h('tr', {}, h('td'), h('td'), h('td', { class: 'cfrow', text: L.confusLine(x) }))); });
         if (g === 0 && q.tg && q.tg.n) rows.appendChild(h('tr', {}, h('td'), h('td'), h('td', { class: 'cfrow', text: 'つながり:' + q.tg.n })));
@@ -2622,29 +3019,113 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       root.appendChild(btn('つぎへ', function () { S = null; render(); }));
       return root;
     }
-    var k = S.keys[S.pos], sp = L.splitKey(k), q = qById[sp.id];
+    var k = S.keys[S.pos], it = testItem(k), sp = L.splitKey(k), q = qById[sp.id];
     root.appendChild(h('p', { class: 'kicker', text: ttl + '  ' + (S.pos + 1) + ' / ' + S.keys.length }));
+    var put = function (t, g) {
+      S.ans[k] = { t: t, g: g }; S.typed = ''; S.pos++;
+      if (S.pos >= S.keys.length) finishCTest(); else { saveTest(); render(); focusAns(); }
+    };
+    if (it.kind === 'tf') {
+      root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '正しい文か、誤りの文か' }), h('p', { class: 'q', text: it.x.st })));
+      root.appendChild(h('div', { class: 'bar' }, btn('誤り', function () { put('誤り', it.x.a ? 0 : 1); }, 'sec'), btn('正しい', function () { put('正しい', it.x.a ? 1 : 0); })));
+      return root;
+    }
+    if (it.kind === 'sh') {
+      root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '史料' }), shTextNode(it.x))); root.appendChild(h('div', { class: 'card' }, h('p', { class: 'q', text: it.q.q })));
+      if ((it.q.ch || []).length) { it.q.ch.forEach(function (c) { root.appendChild(btn(c, function () { put(c, L.shiryoGrade(it.q, c) ? 1 : 0); }, 'sec opt')); }); return root; }
+    } else {
     var hd2 = qHead(sp.id, q, [sp.i], { kind: S.kind, prevId: null });
     root.appendChild(h('div', { class: 'card' }, hd2, questionNode(q, [sp.i], false)));
-    var inp = h('input', { type: 'text', 'aria-label': '空欄 ' + (sp.i + 1) + ' の答え', autocomplete: 'off', value: S.typed });
+    }
+    var inp = h('input', { type: 'text', 'aria-label': it.kind === 'sh' ? '史料の問いの答え' : '空欄 ' + (sp.i + 1) + ' の答え', autocomplete: 'off', 'data-ans': '1', value: S.typed });
     inp.addEventListener('input', function () { S.typed = inp.value; });
     root.appendChild(inp);
     var go = function () {
-      var g = L.gradeBlank(S.typed, q.b[sp.i], isCheck ? 'waseda' : stageNow());
-      S.ans[k] = { t: S.typed, g: g }; S.typed = ''; S.pos++;
-      if (S.pos >= S.keys.length) { finishCTest(); } else render();
+      put(S.typed, it.kind === 'sh' ? (L.shiryoGrade(it.q, S.typed) ? 1 : 0) : L.gradeBlank(S.typed, q.b[sp.i], isCheck ? 'waseda' : stageNow()));
     };
     inp.addEventListener('keydown', function (e) { if (L.isPlainEnter(e)) go(); }); // 漢字に変える時の Enter では採点しない
     root.appendChild(h('div', { class: 'bar' }, btn('決定', go)));
     return root;
   }
+  function focusAns() { var i = main.querySelector('input[data-ans]'); if (i) i.focus(); } // 次の問題で、すぐ書けるように
   function finishCTest() {
-    var tot = 0; S.keys.forEach(function (k) { var g = S.ans[k].g; tot += g; recordCard(k, g >= 1); countSec(L.splitKey(k).id, 1, g >= 1 ? 1 : 0); }); // 間違えた空欄は復習に戻る
+    var tot = 0; S.keys.forEach(function (k) {
+      var g = S.ans[k].g, ti = testItem(k); tot += g;
+      if (ti.kind === 'tf') { progress.flow = L.flowRecordOnce(flowDoc(), ti.x.id, g === 1, today()); return; }
+      if (ti.kind === 'sh') { if (g < 1) progress.flow = L.flowRecordOnce(flowDoc(), ti.x.id, false, today()); return; } // 1問だけなので、間違えた時だけ復習へ
+      recordCard(k, g >= 1); countSec(L.splitKey(k).id, 1, g >= 1 ? 1 : 0); }); // 間違えた空欄は復習に戻る
     if (S.kind === 'check') progress.checks[L.DATES.CHECK] = { score: tot, pass: L.checkPass(tot, S.keys.length), at: today(), n: S.keys.length };
     else { progress.chTest[S.ch] = { score: tot, pass: L.testPass(tot), at: today(), n: S.keys.length }; progress.step.done['ctest:' + S.ch] = 1; }
     progress.step.q += S.keys.length; progress.step.ok += Math.floor(tot);
-    progress.step.minutes += S.keys.length * L.SEC_PER_Q / 60; saveProgress(); updateDaily(); S.done = true; render();
+    progress.step.minutes += S.keys.length * L.SEC_PER_Q / 60; S.done = true; saveTest(); updateDaily(); render();
   }
+
+  /* ---------- 復習動画の再生。場所は window.JP_VIDEO_SRC(docs\データの形.md)があればそこから、無ければ v/NN.mp4。XS 版で関数が無い時は、ファイル名の案内だけ ---------- */
+  var pv = null; // 開いている再生の画面
+  // XS 版は、動画の関数(XS.videoUrl。暗号のファイルを読んで blob の url を返す)がある時だけ再生できる
+  if (XSV && typeof XSV.videoUrl === 'function' && typeof window.JP_VIDEO_SRC !== 'function') window.JP_VIDEO_SRC = function (v) { return XSV.videoUrl(v); };
+  function canPlay() { return !XSV || typeof window.JP_VIDEO_SRC === 'function'; }
+  var vGate = L.videoGate(function (v) { return typeof window.JP_VIDEO_SRC === 'function' ? window.JP_VIDEO_SRC(v) : Promise.resolve(L.videoSrc(v, INDEX.vurl)); });
+  function vLabel(v) { var l = L.videoLabel(v, (INDEX.vtitle || {})[v], (INDEX.vlen || {})[v], (INDEX.vfile || {})[v], canPlay()); if (!canPlay()) l.sub += '(置き場所:' + L.VIDEO_PLACE + ')'; else if (XSV) l.sub += '。' + L.VIDEO_SIZE; return l; }
+  function playBtn(v) { return canPlay() ? h('button', { class: 'small vplay', type: 'button', 'aria-label': '復習動画 ' + v + ' を再生', text: '再生', onclick: function () { openPlayer(v, function () { progress.vid = L.vidSeen(progress.vid, v, today(), Date.now()); saveProgress(); updateDaily(); render(); }); } }) : null; }
+  function vposAll() { var o = null; try { o = JSON.parse(lsGet('jp:vpos') || '{}'); } catch (e) { o = null; } return o && typeof o === 'object' ? o : {}; }
+  function vposSave(v, t) { var o = vposAll(); if (t > 0) o[v] = Math.floor(t); else delete o[v]; lsSet('jp:vpos', JSON.stringify(o)); }
+  // 画面全体にかぶせる(下の画面が描き直されても、再生は止まらない)。onSeen=「見た」を押した時
+  function openPlayer(v, onSeen) {
+    if (pv) closePlayer();
+    var prevFocus = document.activeElement, rate = +lsGet('jp:vrate') || 1, lb = vLabel(v), last = 0, ok = false, done = false, tm = null, gone = false, fixTo = 0;
+    if (L.VIDEO_RATES.indexOf(rate) < 0) rate = 1;
+    var vd = h('video', { controls: '', playsinline: '', preload: 'metadata' });
+    var msg = h('p', { class: 'muted', role: 'status' }), seenB = btn('見た', function () { closePlayer(); onSeen(); }, 'sec');
+    var pl = btn('再生', toggle), rates = h('div', { class: 'vrates' });
+    function toggle() { if (!ok) return; if (vd.paused) { var p = vd.play(); fixTo = Date.now() + 1500; if (p && p.catch) p.catch(playNg); } else vd.pause(); }
+    function playNg(e) { // iPhone で断られた時などは、もう一度押してもらう
+      if (gone) return; var a = L.videoPlayErr(e, !!vd.error); if (a === 'bad') bad(); else if (a === 'retry') { pl.textContent = '再生'; msg.textContent = '再生が始まりませんでした。もう一度「再生」を押してください。'; }
+    }
+    function seek(d) { if (ok) vd.currentTime = L.videoSeek(vd.currentTime, d, vd.duration); }
+    function bad(e) { // 読めない時は、ファイル名の案内。「見た」はそのまま押せる
+      if (gone) return; clearTimeout(tm); vd.style.display = 'none'; ctl.style.display = 'none'; rates.style.display = 'none'; msg.className = 'warn';
+      msg.textContent = L.videoErrText(e) + ' PCの「' + L.VIDEO_PLACE + '」の ' + ((INDEX.vfile || {})[v] || v) + ' を見てください。';
+    }
+    function setRate(x) { rate = x; vd.defaultPlaybackRate = x; vd.playbackRate = x; lsSet('jp:vrate', String(x)); Array.prototype.forEach.call(rates.children, function (b) { b.setAttribute('aria-pressed', String(+b.getAttribute('data-r') === x)); }); }
+    function full() {
+      if (document.fullscreenElement) { document.exitFullscreen(); return; }
+      if (vd.requestFullscreen) { var p = vd.requestFullscreen(); if (p && p.catch) p.catch(function () { }); } else if (vd.webkitEnterFullscreen) vd.webkitEnterFullscreen(); // iPhone
+    }
+    function keep() { if (ok && !done) vposSave(v, vd.currentTime); }
+    var ctl = h('div', { class: 'vctl' }, btn('10秒戻る', function () { seek(-10); }, 'sec'), pl, btn('10秒進む', function () { seek(10); }, 'sec'));
+    L.VIDEO_RATES.forEach(function (x) { rates.appendChild(h('button', { class: 'small', type: 'button', 'data-r': String(x), text: x + '倍', onclick: function () { setRate(x); } })); });
+    rates.appendChild(h('button', { class: 'small', type: 'button', text: '画面いっぱい', onclick: full }));
+    vd.addEventListener('loadedmetadata', function () {
+      if (ok || gone) return; ok = true; clearTimeout(tm); msg.textContent = ''; pl.textContent = '再生'; pl.disabled = false; fixTo = Date.now() + 1500; vd.playbackRate = rate;
+      var p = L.videoResume(vposAll()[v] || 0, vd.duration); if (p) { vd.currentTime = p; msg.textContent = '前の続き(' + L.fmtSec(p) + ')から始めます。'; }
+    });
+    vd.addEventListener('ratechange', function () { // 読み込みや再生の始めに戻された時は入れ直す。それ以外は、本人が動画の側で変えた
+      if (vd.playbackRate === rate || !ok) return; if (Date.now() < fixTo) vd.playbackRate = rate; else setRate(vd.playbackRate);
+    });
+    vd.addEventListener('play', function () { msg.textContent = ''; pl.textContent = '止める'; if (done) { done = false; seenB.className = 'btn sec'; } });
+    vd.addEventListener('pause', function () { pl.textContent = '再生'; keep(); });
+    vd.addEventListener('timeupdate', function () { if (Math.abs(vd.currentTime - last) >= 5) { last = vd.currentTime; keep(); } });
+    vd.addEventListener('ended', function () { done = true; vposSave(v, 0); seenB.className = 'btn'; msg.textContent = '最後まで見ました。「見た」を押すと記録します。'; if (document.fullscreenElement) document.exitFullscreen(); seenB.focus(); });
+    vd.addEventListener('error', bad); pl.textContent = '読み込み中'; pl.disabled = true; msg.textContent = '動画を読み込んでいます…';
+    tm = setTimeout(function () { if (!ok && !vd.error && !gone) msg.textContent = '読み込みに時間がかかっています。開けない時は、PCの「' + L.VIDEO_PLACE + '」の ' + ((INDEX.vfile || {})[v] || v) + ' を見てください。'; }, 10000);
+    function onKey(e) { // 下の画面(一問一答など)のキーは、再生の間は効かない
+      var a = L.videoKey(e); if (e.key === 'Tab' || e.key === 'Enter' || (a === 'close' && document.fullscreenElement)) { e.stopPropagation(); return; }
+      e.stopPropagation(); if (!a) return; e.preventDefault();
+      if (a === 'close') closePlayer(); else if (a === 'toggle') { if (!e.repeat) toggle(); } else seek(a === 'back' ? -10 : 10);
+    }
+    var box = h('div', { class: 'vbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': lb.big }, h('div', { class: 'vin' },
+      h('p', { class: 'q', text: lb.big }), vd, msg, ctl, rates, h('div', { class: 'vctl' }, btn('閉じる', function () { closePlayer(); }, 'sec'), seenB),
+      h('p', { class: 'note', text: 'キー:空白=再生/止める、←→=10秒' })));
+    document.addEventListener('keydown', onKey, true); document.addEventListener('visibilitychange', keep); window.addEventListener('pagehide', keep);
+    pv = { close: function () {
+      keep(); ok = false; gone = true; clearTimeout(tm); vGate.close(); document.removeEventListener('keydown', onKey, true); document.removeEventListener('visibilitychange', keep); window.removeEventListener('pagehide', keep);
+      vd.removeEventListener('error', bad); vd.pause(); vd.removeAttribute('src'); vd.load(); box.remove(); if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+    } };
+    setRate(rate); document.body.appendChild(box); (pl.disabled ? box.querySelector('.vctl:last-of-type .btn') : pl).focus();
+    if (vGate.open(v, function (u) { vd.src = u; }, bad) === 'wait') msg.textContent = '前の動画の読み込みが終わるのを待っています…';
+  }
+  function closePlayer() { var p = pv; pv = null; if (p) p.close(); }
 
   /* ---------- きょう ---------- */
   function describe(t) {
@@ -2652,19 +3133,22 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       case 'review': return { k: '期限の来た復習', big: '復習 ' + t.n + '問', btn: 'はじめる' };
       case 'quiz': return { k: t.no + '本目の範囲', big: '一問一答 ' + t.ids.length + '問', btn: 'はじめる' };
       case 'video': return { k: (t.no) + ' / ' + lessonsList().length, big: t.no + '本目 ' + t.lesson.title, btn: '開く' };
-      case 'break': return { k: '4本そろいました', big: '休憩', btn: '休憩を終えた' };
+      case 'break': return { k: t.rn ? t.rn + '問そろいました' : '4本そろいました', big: '休憩', btn: '休憩を終えた' };
       case 'regrade': return { k: '採点待ちの白紙', big: '白紙の採点:' + topicById(t.id).title, btn: XSV ? '次へ(今夜採点されます)' : '採点する' };
       case 'hakushi': return { k: t.retry ? '前日に不合格だった白紙' : t.round ? '区切りの白紙(もう一度)' : '白紙', big: '白紙:' + ((INDEX.topics.filter(function (x) { return x.id === t.id; })[0] || {}).title || t.id), btn: '白紙を開く' };
-      case 'ctest': return { k: INDEX.chapters[t.ch] + 'の章', big: '章のテスト 20問', btn: 'はじめる' };
+      case 'ctest': var s1 = testSave('ctest', t.ch); return { k: INDEX.chapters[t.ch] + 'の章', big: '章のテスト ' + (s1 ? s1.keys.length : 20) + '問', btn: s1 && s1.pos ? 'つづきから(' + (s1.pos + 1) + '問目)' : 'はじめる' };
       case 'rgroup': return { k: t.no + '本目の範囲', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
       case 'xgroup': return { k: '×だけ', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
       case 'hist': return { k: '歴史総合(まだ解いていない問題)', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
       case 'once': return { k: '前に一度で言えた★3', big: '★3の見直し ' + t.n + '問', btn: 'はじめる' };
       case 'r3sort': return { k: '直前の並べ替え', big: '並べ替え ' + t.n + '問', btn: 'はじめる' };
-      case 'check': return { k: '全範囲から', big: '8割チェック 50問', btn: 'はじめる' };
+      case 'check': var s2 = testSave('check'); return { k: '全範囲から', big: '用語の確認 50問', btn: s2 && s2.pos ? 'つづきから(' + (s2.pos + 1) + '問目)' : 'はじめる' };
+      case 'tf': return { k: '正しい文か、誤りの文か', big: '正誤 ' + t.n + '文', btn: 'はじめる' };
+      case 'shiryo': return { k: t.rev ? '期限の来た史料' : '史料を読む', big: t.rev ? '史料カード(もう一度)' : '史料カード 1題', btn: 'はじめる' };
+      case 'naze': return { k: t.regrade ? '採点待ち' : '短い文で書く', big: t.regrade ? '「なぜ」の採点' : '「なぜ」を書く 1題', btn: t.regrade ? '採点する' : 'はじめる' };
       case 'century': { var cc = centuryById(t.id) || {}; return { k: t.round ? '区切りの世紀(並べ替えだけ)' : '世紀の流れ', big: (cc.label || t.id) + (cc.era ? ' ' + cc.era : ''), btn: 'はじめる' }; }
       case 'flowreview': return { k: '期限の来た2択と並べ替え', big: '流れの復習 ' + t.n + '問', btn: 'はじめる' };
-      case 'rvideo': var vl = L.videoLabel(t.v, (INDEX.vtitle || {})[t.v], t.len, (INDEX.vfile || {})[t.v]); return { k: t.rec ? 'もう一度見るとよい' : '復習動画を見る', big: vl.big, sub: vl.sub, btn: '見た' };
+      case 'rvideo': var vl = vLabel(t.v); return { k: t.rec ? 'もう一度見るとよい' : '復習動画を見る', big: vl.big, sub: vl.sub, btn: '見た' };
     }
     return { k: '', big: '', btn: '' };
   }
@@ -2699,7 +3183,10 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     else if (t.type === 'hakushi') { tab = 'hakushi'; hview = { id: t.id, mode: 'idle', round: t.round || null }; render(); }
     else if (t.type === 'regrade') { st.done[t.key] = 1; if (XSV) { saveProgress(); render(); } else { tab = 'hakushi'; regrade(t.id); } } // XS 版:採点は夜にまとめて。今日はとばす
     else if (t.type === 'ctest') startCTest(t.ch);
-    else if (t.type === 'century') startFlow({ owner: 'today', cid: t.id, key: t.key, round: t.round || null, sortOnly: !!t.sortOnly });
+    else if (t.type === 'century') startFlow({ owner: 'today', cid: t.id, key: t.key, round: t.round || null, sortOnly: !!t.sortOnly, sorts: t.sorts || null });
+    else if (t.type === 'tf') startTf(t.ids);
+    else if (t.type === 'shiryo') startShiryo(t.id, t.rev);
+    else if (t.type === 'naze') { if (t.regrade) { st.done[t.key] = 1; regradeNaze(t.id); } else startNaze(t.id); }
     else if (t.type === 'flowreview' || t.type === 'r3sort') startFlow({ owner: 'today', review: t.ids, key: t.key });
   }
   function todayView() {
@@ -2708,7 +3195,8 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (view && view.name === 'result' && view.owner === 'today') return resultView();
     if (view && view.name === 'video') return videoView();
     if (fv && fv.owner === 'today') return flowView();
-    var q = queue(), est = L.estimateQueue(q, plan.speed), ph = q.phase, study = L.isStudyPhase(ph);
+    if (xv) return extraView();
+    var q = queue(), est = L.estimateQueue(q, plan.speed) + L.estimateMore(q, st.q >= 30 ? 1 - st.ok / st.q : null), ph = q.phase, study = L.isStudyPhase(ph);
     var off = plan.offDays.indexOf(today()) >= 0 && !st.force;
     var next = q.next;
     var c = h('div', { class: 'card' });
@@ -2721,17 +3209,24 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       c.appendChild(h('p', { class: 'kicker', text: '今日' })); c.appendChild(h('p', { class: 'big', text: '休みの日' }));
       root.appendChild(c); root.appendChild(btn('それでも進める', function () { st.force = true; saveProgress(); render(); }, 'sec'));
     } else if (!next) {
-      c.appendChild(h('p', { class: 'kicker', text: '今日' })); c.appendChild(h('p', { class: 'big', text: '今日はおしまい' })); root.appendChild(c);
+      c.appendChild(h('p', { class: 'kicker', text: '今日' })); c.appendChild(h('p', { class: 'big', text: '今日はおしまい' }));
+      L.endLines(makeCtx(), ph).forEach(function (t) { c.appendChild(h('p', { text: t })); });
+      root.appendChild(c);
+      var tw = L.todayWrong(allCards(), info, today(), 20, st.ag);
+      if (tw.length) root.appendChild(btn('今日の×だけ もう一度(' + tw.length + '問・約' + Math.max(1, Math.round(tw.length * L.SEC_PER_Q / 60)) + '分)', function () { startSession({ key: 'again', kind: 'again', owner: 'today', items: tw }).catch(function () { main.appendChild(h('p', { class: 'warn', text: '問題を読み込めませんでした。もう一度押してください。' })); }); }, 'sec'));
     } else {
       var d = describe(next);
       c.appendChild(h('p', { class: 'kicker', text: d.k })); c.appendChild(h('p', { class: 'big', text: d.big })); if (d.sub) c.appendChild(h('p', { class: 'note', text: d.sub })); root.appendChild(c);
-      root.appendChild(btn(d.btn, function () { doTask(next); }));
+      if (next.type === 'rvideo' && canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(next.v, function () { doTask(next); }); }));
+      root.appendChild(btn(d.btn, function () { doTask(next); }, next.type === 'rvideo' && canPlay() ? 'sec' : ''));
       if (next.type === 'rvideo') root.appendChild(btn('あとで', function () { progress.vid = L.vidLater(progress.vid, next.v, today(), Date.now(), next.rec); saveProgress(); render(); }, 'sec'));
     }
+    var dueN = st.done.review ? 0 : dueItems().length, dueMore = dueTotal() - dueN; // たまっている数も見せる
     root.appendChild(h('div', { class: 'facts' },
       h('div', {}, h('b', { text: String(study ? q.remainQ : q.remainLessons) }), h('span', { text: study ? '今日の残り(問)' : '今日の残り(本)' })),
       h('div', {}, h('b', { text: L.fmtDur(est) }), h('span', { text: '見込み時間' })),
-      h('div', {}, h('b', { text: String(dueItems().length) }), h('span', { text: '今日の復習' }))));
+      h('div', {}, h('b', { text: String(dueN) }), h('span', { text: '今日の復習' + (dueMore > 0 ? '(ほかに' + dueMore + ')' : '') }))));
+    if (!off && L.lateR1(today(), ph)) root.appendChild(h('p', { class: 'warn', text: '1周目が、あと' + (lessonsList().length - progress.lessonDone) + '本 残っています。復習は、★3の×を先に出します。' }));
     var tg = L.dailyTarget({ plan: plan, total: lessonsList().length, lessonDone: st.startLesson == null ? progress.lessonDone : st.startLesson, today: today() });
     if (study && st.rBehind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.rFinish || '?') + ' に終わります(1日' + L.dayQMax(ph.round) + '問が上限)。' + (ph.round === '2' ? '近代・現代から先に出します。' : '') }));
     if (!study && st.behind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.finish || '?') + ' に一巡です(1日16本が上限)。' }));
@@ -2825,6 +3320,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   function topicById(id) { return INDEX.topics.filter(function (t) { return t.id === id; })[0]; }
   async function loadHak(id) { if (!hak[id]) hak[id] = (await Store.load('hakushi/' + id)) || { tries: [] }; return hak[id]; }
   document.addEventListener('visibilitychange', function () {
+    if (document.hidden && invalidateNaze() && tab === 'today') render();
     if (document.hidden && invalidateWriting()) { if (tab === 'hakushi') render(); }
   });
   var LIVE_MODES = ['writing', 'cloze', 'order']; // 画面を離れたら無効になる途中の状態
@@ -2833,6 +3329,8 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     hview.mode = 'idle'; hview.text = ''; hview.cz = null; hview.confirm = false;
     hview.notice = '別の画面に移ったので、途中の答えは無効です。最初からやり直してください。'; return true;
   }
+  // 合格した白紙(穴埋めと並べ替えまで受かったか、全文で合格):記録だけの「もう一度」で開ける
+  function canAgain(p) { var g = L.lightStages(p.tries); return !!(p.closed || g.s2 || g.s3); }
   function lightOn() { return phaseNow().name === 'r1' && !(hview && hview.round); } // 1周目の間の白紙は軽い形
   async function judgeWithClaude(topic, text, stage) {
     var sample = null;
@@ -2887,8 +3385,9 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (hview !== hv || tab !== 'hakushi') return;
     var topic = topicById(hview.id), cz = L.clozeBuild(topic), groups = topic.order || [];
     var st0 = L.lightStages(((progress.hakushi || {})[topic.id] || {}).tries); // 段1に受かっていて段2が未なら、並べ替えだけ
-    hview.only2 = L.lightPlan(st0) === 'order' && groups.length > 0; hview.showModel = false; hview.cont = !lightOn(); // cont: 2周目以降は段2まで受かったら、同じ回で続けて全文へ
-    hview.redo = hview.only2 ? null : L.redoPlan(cz, d.tries); hview.orderWarn = false;
+    var ag = !!hview.again; // 記録だけの「もう一度」は、いつも最初から
+    hview.only2 = !ag && L.lightPlan(st0) === 'order' && groups.length > 0; hview.showModel = false; hview.cont = !ag && !lightOn(); // cont: 2周目以降は段2まで受かったら、同じ回で続けて全文へ
+    hview.redo = hview.only2 || ag ? null : L.redoPlan(cz, d.tries); hview.orderWarn = false;
     hview.free = false; hview.mode = hview.only2 ? 'order' : hview.redo ? 'cloze' : 'read'; hview.notice = ''; hview.cz = cz; hview.lin = cz.blanks.map(function () { return ''; });
     hview.groups = groups; hview.ord = groups.map(function (g) { return L.orderShuffle(g.length); }); hview.picks = groups.map(function () { return []; });
     hview.started = Date.now(); render();
@@ -2910,11 +3409,13 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     else if (hv.redo) { res = L.redoResult(hv.cz, hv.redo, hv.lin, hv.groups, hv.picks, stg); rec = L.redoRecord(res, { at: new Date().toISOString(), date: t, stage: stg, secs: secs }); }
     else { res = L.lightResult(hv.cz, hv.lin, hv.groups, hv.picks, stg); rec = L.lightRecord(res, { at: new Date().toISOString(), date: t, stage: stg, secs: secs }); rec.missN = res.cloze.missN; }
     if (rd) rec.rd = rd; // 2周目以降の区切りの白紙で通した段(1周目の記録とは分けて数える)
+    if (hv.again) rec.free = true; // 記録だけ。合否・段・出し直しには使わない
     var d = await loadHak(topic.id);
     d.tries.push(rec);
     Store.save('hakushi/' + topic.id, d); mirrorHak(topic.id);
     var dec = L.afterSubmit(L.todayCount(d.tries, t, rd, true), res.pass, false), p;
-    if (hv.cont && res.pass) { dec = 'next'; p = progress.hakushi[topic.id]; } // 段2まで受かった:同じ回で続けて段3(全文)へ
+    if (hv.again) { dec = 'free'; p = { closed: true }; }
+    else if (hv.cont && res.pass) { dec = 'next'; p = progress.hakushi[topic.id]; } // 段2まで受かった:同じ回で続けて段3(全文)へ
     else p = settleTry(topic, dec, rd);
     progress.step.minutes += secs / 60; saveProgress(); updateDaily();
     await lightLinks(topic, res, hv);
@@ -3027,6 +3528,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       root.appendChild(h('p', { class: 'muted', text: only2next ? '穴埋めは合格しています。並べ替えだけ、もう1回やります(例文は「例文を見る」で開けます)。' : L.redoPrev(((progress.hakushi || {})[topic.id] || {}).tries) ? '間違えた空欄だけ、もう1回解きます。' : '抜けた所を確かめました。もう1回、例文を読むところからやります。' }));
       root.appendChild(btn('もう一度', startLight));
     } else {
+      if (dec === 'free') root.appendChild(h('p', { class: 'muted', text: '記録だけの「もう一度」です。合否は今日の流れには使いません。' }));
       if (dec === 'tomorrow') root.appendChild(h('p', { class: 'warn', text: hv.closed ? '合格には届きませんでした。抜けた所を確かめてください。' : '明日の最初にもう一度出ます。合格するか2回やるまで、明日の動画には進めません。' }));
       if (hv.closed) { root.appendChild(h('h2', { text: '例文' })); root.appendChild(h('div', { class: 'model', text: topic.model })); }
       root.appendChild(btn('つぎへ', function () { hview = null; tab = 'today'; render(); }));
@@ -3040,6 +3542,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     hview = { id: id, mode: 'grading' }; render();
     var judge = await judgeWithClaude(topic, t.text), res = L.combine(topic, t.stage || stageNow(), t.text, judge);
     if (!res.pending) {
+      d = await loadHak(id); t = d.tries.filter(function (x) { return x.at === t.at; })[0] || t; // 待つ間に別の端末の記録が届くと、読み直しになる
       t.pending = false; t.score = res.score; t.pass = res.pass; t.wrong = res.wrongs; Store.save('hakushi/' + id, d); mirrorHak(id);
       var p = progress.hakushi[id];
       if (t.rd) { /* 区切りの白紙は、合否で1周目の状態を変えない */ }
@@ -3067,6 +3570,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
         var can = isPending ? 'pending' : ((!p.closed && (t.after <= progress.lessonDone || p.tries.length)) || (isNext && q.next.round)) ? 'open' : '';
         var td = h('td'); if (can === 'pending') td.appendChild(XSV ? h('span', { class: 'muted', text: '今夜採点されます' }) : small('採点する', function () { regrade(t.id); }));
         else if (can === 'open' && isNext) td.appendChild(small('書く', function () { hview = { id: t.id, mode: 'idle', round: q.next.round || null }; render(); }));
+        else if (can !== 'pending' && canAgain(p)) td.appendChild(small('もう一度', function () { hview = { id: t.id, mode: 'idle', again: true, round: null }; render(); window.scrollTo(0, 0); }));
         tr.appendChild(td); lst.appendChild(tr);
       });
       if (!INDEX.topics.length) root.appendChild(h('p', { class: 'muted', text: 'お手本のデータがまだありません。' }));
@@ -3080,7 +3584,11 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       var lt = lightOn(), startFull = function () { hview.free = lt; hview.mode = 'writing'; hview.notice = ''; hview.text = ''; hview.started = Date.now(); hview.confirm = false; render(); };
       var sg = L.lightStages(((progress.hakushi || {})[topic.id] || {}).tries), rl = !lt && !sg.s2;
       root.appendChild(stageNode(sg));
-      if (lt || rl) {
+      if (hview.again) {
+        root.appendChild(h('p', { class: 'muted', text: '合格した白紙の「もう一度」です。記録だけして、合否は流れに使いません。途中で別の画面に移ると最初からやり直しです。' }));
+        root.appendChild(btn('穴埋めと並べ替え', startLight));
+        root.appendChild(btn('全文で書く', function () { startFull(); hview.free = true; render(); }, 'sec'));
+      } else if (lt || rl) {
         var only = L.lightPlan(sg) === 'order', again = !only && !!L.redoPrev(((progress.hakushi || {})[topic.id] || {}).tries);
         root.appendChild(h('p', { class: 'muted', text: only ? '穴埋めは合格済みです。並べ替えだけやり直します(古い順にタップ)。' : again ? '前回間違えた空欄だけ解き直します(例文は出ません)。言えた分と合わせて穴埋め8割以上、並べ替えが全部正しければ合格です。貼り付けはできません。途中で別の画面に移ると最初からやり直しです。' : '例文を読む → 穴埋め → 並べ替え。穴埋め8割以上で、並べ替えが全部正しければ合格です。貼り付けはできません。途中で別の画面に移ると最初からやり直しです。' }));
         if (rl) root.appendChild(h('p', { class: 'muted', text: '段2(並べ替え)まで受かっていないので、先に段1・2をします。受かったら、続けて全文を書きます。' }));
@@ -3151,10 +3659,13 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   /* ---------- 世紀ごとの流れ(年表・並べ替え・原因/結果の2択) ---------- */
   var fv = null; // 今開いている流れ:{owner:'today'|'free', cid, step:'tl'|'q'|'fin', qs, pos, cur, ok, n, ...}
   function centuriesList() { return INDEX.centuries || []; }
-  function centuryById(id) { return centuriesList().filter(function (c) { return c.id === id; })[0]; }
+  var temaC = null;
+  function temaList() { return temaC || (temaC = L.temaCents(INDEX.tema)); }
+  function centuryById(id) { return centuriesList().concat(temaList()).filter(function (c) { return c.id === id; })[0]; }
   function flowDoc() { return progress.flow; }
   function flowQuestionsFor(o) {
-    var idx = L.flowIndex(centuriesList());
+    var idx = L.flowIndex(centuriesList().concat(temaList()));
+    if (o.sorts) return L.flowQs(o.sorts, idx);
     if (o.review) return L.flowQs(o.review, idx);
     var c = centuryById(o.cid), qs = L.flowQuestions(c);
     return o.sortOnly ? qs.filter(function (x) { return x.kind === 'sort'; }) : qs;
@@ -3387,7 +3898,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     var w = h('div');
     w.appendChild(h('h2', { text: 'この区切りの授業・復習動画・白紙・一問一答' }));
     (s.les || []).forEach(function (no) { var l = lessonsList()[no - 1]; if (l) w.appendChild(h('p', { text: '授業 ' + no + '本目 ' + l.title + (no <= progress.lessonDone ? '(ずみ)' : '') })); });
-    (s.v || []).forEach(function (v) { var vl = L.videoLabel(v, (INDEX.vtitle || {})[v], (INDEX.vlen || {})[v], (INDEX.vfile || {})[v]); w.appendChild(h('p', {}, vl.big + (((progress.vid || {})[v] || {}).seen ? '(見た)' : ''), h('span', { class: 'note', text: ' ' + vl.sub }))); });
+    (s.v || []).forEach(function (v) { var vl = vLabel(v); w.appendChild(h('p', {}, playBtn(v), vl.big + (((progress.vid || {})[v] || {}).seen ? '(見た)' : ''), h('span', { class: 'note', text: ' ' + vl.sub }))); });
     (s.tp || []).forEach(function (id) { var t = topicById(id); if (t) w.appendChild(h('p', { text: '白紙 ' + t.title })); });
     var msg = h('p', { class: 'muted' });
     if (S) w.appendChild(h('p', { class: 'muted', text: '解いている途中の問題があるので、ここからは始められません。' }));
@@ -3483,8 +3994,8 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     }
     if (fv.step === 'q') {
       var x = fv.qs[fv.pos], cc = centuryById(x.cid);
-      root.appendChild(h('p', { class: 'kicker', text: (fv.review ? '流れの復習' : cc.label + ' の流れ') + '  ' + (fv.pos + 1) + ' / ' + fv.qs.length + (x.kind === 'sort' ? '  並べ替え' : x.kind === 'pair' ? '  組み合わせ' : '  2択') }));
-      if (fv.sortOnly && !fv.review) {
+      root.appendChild(h('p', { class: 'kicker', text: (fv.review ? '流れの復習' : cc.tema ? cc.label : cc.label + ' の流れ') + '  ' + (fv.pos + 1) + ' / ' + fv.qs.length + (x.kind === 'sort' ? '  並べ替え' : x.kind === 'pair' ? '  組み合わせ' : '  2択') }));
+      if (fv.sortOnly && !fv.review && !cc.tema) {
         root.appendChild(h('p', {}, small(fv.showTl ? '年表をとじる' : '年表を見る', function () { fv.showTl = !fv.showTl; render(); })));
         if (fv.showTl) root.appendChild(timelineNode(cc));
       }
@@ -3501,13 +4012,13 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     return root;
   }
   function sortNode(x, c) {
-    var ev = L.sortEvents(c, x.ref), cur = fv.cur, root = h('div'), box = h('div', { class: 'card' });
+    var ev = L.sortEvents(c, x.ref), show = L.sortShow(ev), cur = fv.cur, root = h('div'), box = h('div', { class: 'card' });
     box.appendChild(h('p', { class: 'kicker', text: '古い順にタップ(' + cur.picks.length + ' / ' + ev.length + ')' }));
-    var line = h('ol', { class: 'picked' }); cur.picks.forEach(function (ix) { line.appendChild(h('li', { text: ev[ix].w + (cur.judged ? '(' + ev[ix].yt + ')' : '') })); });
+    var line = h('ol', { class: 'picked' }); cur.picks.forEach(function (ix) { line.appendChild(h('li', { text: cur.judged ? ev[ix].w + '(' + ev[ix].yt + ')' : show[ix] })); });
     box.appendChild(line);
     if (!cur.judged) {
       var row = h('div', { class: 'jrow' });
-      cur.ord.forEach(function (ix) { if (cur.picks.indexOf(ix) >= 0) return; row.appendChild(h('button', { class: 'small', type: 'button', text: ev[ix].w, onclick: function () { cur.picks.push(ix); render(); } })); });
+      cur.ord.forEach(function (ix) { if (cur.picks.indexOf(ix) >= 0) return; row.appendChild(h('button', { class: 'small srt', type: 'button', text: show[ix], onclick: function () { cur.picks.push(ix); render(); } })); });
       box.appendChild(row);
       if (cur.picks.length) box.appendChild(h('p', {}, small('やり直す', function () { cur.picks = []; render(); })));
     }
@@ -3515,13 +4026,14 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (!cur.judged) { var go = btn('答え合わせ', function () { var r = L.sortJudge(c, x.ref, cur.picks); cur.judged = r; flowAnswered(r.ok); render(); }); if (cur.picks.length < ev.length) go.disabled = true; root.appendChild(go); }
     else {
       root.appendChild(h('div', { class: 'card' }, h('p', { class: cur.judged.ok ? 'ok big' : 'ng big', text: cur.judged.ok ? '正しい' : '違います' }),
-        h('p', { class: 'kicker', text: '正しい順' }), (function () { var ol = h('ol', { class: 'picked' }); cur.judged.correct.forEach(function (e) { ol.appendChild(h('li', { text: e.yt + ' ' + e.w })); }); return ol; })()));
+        h('p', { class: 'kicker', text: '正しい順' }), (function () { var ol = h('ol', { class: 'picked' }); cur.judged.correct.forEach(function (e, i) { ol.appendChild(h('li', {}, e.yt + ' ' + e.w, show[i] !== e.w ? h('span', { class: 'note', text: ' ' + show[i] }) : null)); }); return ol; })()));
       root.appendChild(btn('つぎへ', flowNext));
     }
     return root;
   }
   function causeNode(x, c) {
     var cur = fv.cur, q = x.ref, root = h('div');
+    root.appendChild(h('p', { class: 'note', text: L.solveTip('cause') }));
     root.appendChild(h('div', { class: 'card' }, h('p', { class: 'q', text: q.q })));
     cur.opts.forEach(function (o, i) {
       var cls = 'btn sec opt';
@@ -3539,6 +4051,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
   function pairNode(x) {
     var cur = fv.cur, o = cur.pair, root = h('div');
     root.appendChild(h('p', { class: 'note', text: '問1と問2の正しい答えの組み合わせを、下の4つから選びます。' }));
+    root.appendChild(h('p', { class: 'note', text: L.solveTip('pair') }));
     o.sets.forEach(function (set, k) {
       var c = h('div', { class: 'card' }, h('p', { class: 'q', text: '問' + (k + 1) + ' ' + x.refs[k].q }));
       set.forEach(function (s, i) { c.appendChild(h('p', { class: cur.judged && s.right ? 'ok' : '', text: (k ? 'cd' : 'ab').charAt(i) + ' ' + s.text + (cur.judged && s.right ? ' ○' : '') })); });
@@ -3557,13 +4070,160 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     return root;
   }
 
+  /* ---------- 12/24 正誤・史料カード・50字の「なぜ」 ---------- */
+  var xv = null; // 今開いているもの {type:'tf'|'shiryo'|'naze', …}
+  function byId(list, id) { return (list || []).filter(function (x) { return x.id === id; })[0]; }
+  function tfById(id) { return byId(INDEX.tf, id); }
+  function shById(id) { return byId(INDEX.shiryo, id); }
+  function nzById(id) { return byId(INDEX.naze, id); }
+  function flowQOf(id) { return ((progress.flow || {}).q || {})[id] || null; }
+  function leaveExtra() { xv = null; render(); window.scrollTo(0, 0); }
+  function extraView() { return xv.type === 'tf' ? tfView() : xv.type === 'shiryo' ? shiryoView() : nazeView(); }
+  // 正誤:1組ごとに記録するので、途中で閉じても残りから続く
+  function startTf(ids) { xv = { type: 'tf', groups: L.tfGroups(ids, today()), pos: 0, judged: null, ok: 0, n: 0 }; render(); window.scrollTo(0, 0); }
+  function tfAnswer(v) {
+    if (xv.judged) return;
+    var st = progress.step, g = xv.groups[xv.pos], items = g.map(tfById), res = L.tfJudge(items, v), okN = res.filter(Boolean).length;
+    xv.judged = { v: v, res: res }; xv.n += g.length; xv.ok += okN;
+    items.forEach(function (x, i) { progress.flow = L.flowRecordOnce(flowDoc(), x.id, res[i], today()); });
+    st.tf = (st.tf || 0) + g.length; st.tfok = (st.tfok || 0) + okN; st.minutes += L.tfSecs(g.length, today()) / 60;
+    saveProgress(); updateDaily(); render();
+  }
+  function tfView() {
+    var root = h('div'), g = xv.groups[xv.pos], jd = xv.judged;
+    if (!g) {
+      root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: 'おわりました' }), h('p', { class: 'big', text: '正誤 ' + xv.n + '文中 ' + xv.ok + '文 正解' })));
+      if (xv.ok < xv.n) root.appendChild(h('p', { class: 'muted', text: '間違えた文は、また明日出ます。' }));
+      root.appendChild(btn('つぎへ', leaveExtra)); return root;
+    }
+    var two = g.length === 2;
+    root.appendChild(h('p', { class: 'kicker', text: '正誤  ' + (xv.pos + 1) + ' / ' + xv.groups.length }));
+    root.appendChild(h('p', { class: 'note', text: (two ? 'a と b の正誤の組合せを、4つから選びます。' : '正しい文か、誤りの文かを選びます。') + L.solveTip('tf') }));
+    g.map(tfById).forEach(function (x, i) {
+      var c = h('div', { class: 'card' }, h('p', { class: 'q', text: (two ? 'ab'.charAt(i) + ' ' : '') + x.st }));
+      if (jd) {
+        c.appendChild(h('p', { class: jd.res[i] ? 'ok' : 'ng', text: (jd.res[i] ? '○ 正解。' : '× 不正解。') + (x.a ? 'これは正しい文' : 'これは誤りの文') }));
+        if (!x.a && x.fix) c.appendChild(h('p', { text: '違う所:' + x.fix }));
+        if (x.why) c.appendChild(h('p', { class: 'note', text: x.why }));
+        if (x.src) c.appendChild(h('p', { class: 'note', text: x.src }));
+      }
+      root.appendChild(c);
+    });
+    if (jd) { root.appendChild(h('div', { class: 'bar' }, btn('つぎへ', function () { xv.pos++; xv.judged = null; render(); window.scrollTo(0, 0); }))); return root; }
+    if (two) {
+      var gr = h('div', { class: 'tf4' });
+      L.TF_CHOICES.forEach(function (o) { gr.appendChild(btn(o.text, function () { tfAnswer(o.v); }, 'sec')); });
+      root.appendChild(gr);
+    } else root.appendChild(h('div', { class: 'tf4' }, btn('正しい', function () { tfAnswer([true]); }, 'sec'), btn('誤り', function () { tfAnswer([false]); }, 'sec')));
+    return root;
+  }
+  // 史料カード:題名と出典は、答え合わせまで出さない
+  function shTextNode(s) {
+    var p = h('p', { class: 'q shiryo' });
+    L.shiryoText(s.text, s.yomi).forEach(function (sg) { p.appendChild(sg.r ? h('ruby', {}, sg.t, h('rt', { text: sg.r })) : document.createTextNode(sg.t)); });
+    return p;
+  }
+  function startShiryo(id, rev) { var s = shById(id); xv = { type: 'shiryo', id: id, rev: !!rev, ans: s.qs.map(function () { return ''; }), chs: s.qs.map(function (q) { return L.shuffle(q.ch || []); }), judged: null }; render(); window.scrollTo(0, 0); }
+  function judgeShiryo() {
+    if (xv.judged) return;
+    var s = shById(xv.id), st = progress.step, res = s.qs.map(function (q, i) { return L.shiryoGrade(q, xv.ans[i]); }), ok = res.every(Boolean);
+    xv.judged = res; progress.flow = L.flowRecordOnce(flowDoc(), s.id, ok, today());
+    if (xv.rev) st.shR = (st.shR || 0) + 1; else st.shN = (st.shN || 0) + 1;
+    if (ok) st.shok = (st.shok || 0) + 1;
+    st.minutes += xv.rev ? 2.5 : 6; saveProgress(); updateDaily(); render(); window.scrollTo(0, 0);
+  }
+  function shiryoView() {
+    var root = h('div'), s = shById(xv.id), jd = xv.judged;
+    root.appendChild(h('p', { class: 'kicker', text: '史料カード' + (jd ? '  答え' : '') }));
+    if (jd) root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: s.title }), h('p', { text: '出典:' + s.from }), h('p', { class: jd.every(Boolean) ? 'ok' : 'ng', text: jd.filter(Boolean).length + ' / ' + jd.length + ' 正解' })));
+    root.appendChild(h('div', { class: 'card' }, shTextNode(s)));
+    s.qs.forEach(function (q, i) {
+      var c = h('div', { class: 'card' }, h('p', { class: 'q', text: '問' + (i + 1) + ' ' + q.q }));
+      if (jd) c.appendChild(h('p', { class: jd[i] ? 'ok' : 'ng', text: (jd[i] ? '○ ' : '× ') + q.a + (jd[i] ? '' : '  あなた:' + (xv.ans[i] || '(空欄)')) }));
+      else if (xv.chs[i].length) xv.chs[i].forEach(function (o) {
+        c.appendChild(h('button', { class: 'btn sec opt', type: 'button', 'aria-pressed': String(xv.ans[i] === o), text: o, onclick: function (e) {
+          xv.ans[i] = o; Array.prototype.forEach.call(c.querySelectorAll('button'), function (b) { b.setAttribute('aria-pressed', String(b === e.currentTarget)); });
+        } }));
+      });
+      else {
+        var inp = h('input', { type: 'text', 'aria-label': '問' + (i + 1) + ' の答え', autocomplete: 'off', value: xv.ans[i] });
+        inp.addEventListener('input', function () { xv.ans[i] = inp.value; }); c.appendChild(inp);
+      }
+      root.appendChild(c);
+    });
+    if (!jd) { root.appendChild(h('div', { class: 'bar' }, btn('答え合わせ', judgeShiryo))); return root; }
+    if (s.gist) root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '今の言葉で' }), h('p', { text: s.gist })));
+    if (s.pt) root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '見分ける手がかり' }), h('p', { text: s.pt })));
+    if (s.src) root.appendChild(h('p', { class: 'note', text: s.src }));
+    if (!jd.every(Boolean)) root.appendChild(h('p', { class: 'muted', text: '間違えた史料は、また明日出ます。' }));
+    root.appendChild(h('div', { class: 'bar' }, btn('つぎへ', leaveExtra)));
+    return root;
+  }
+  // 50字の「なぜ」。採点は白紙の全文と同じ(Claude が使えない時は採点待ち)
+  function startNaze(id) { xv = { type: 'naze', id: id, mode: 'write', text: '', started: Date.now(), notice: '' }; render(); window.scrollTo(0, 0); }
+  function invalidateNaze() {
+    if (!xv || xv.type !== 'naze' || xv.mode !== 'write' || !xv.text) return false;
+    xv.text = ''; xv.started = Date.now(); xv.notice = '別の画面に移ったので、途中の答えは無効です。最初から書いてください。'; return true;
+  }
+  async function submitNaze() {
+    var v = xv, n = nzById(v.id), text = v.text, secs = Math.round((Date.now() - v.started) / 1000);
+    v.mode = 'grading'; render();
+    var judge = await judgeWithClaude(L.nazeTopic(n), text, 'waseda'), res = L.nazeGrade(n, text, judge), first = !((flowQOf(n.id) || {}).tries || []).length, st = progress.step; // 採点を待つ間に、別の端末の記録に入れかわることがあるので、ここで取る
+    progress.flow = L.nazeRecord(flowDoc(), n.id, { at: new Date().toISOString(), date: today(), text: text, score: res.score, pass: res.pass, pending: res.pending, provisional: res.provisional, miss: res.miss, wrong: res.wrongs, secs: secs });
+    if (first) st.nzN = (st.nzN || 0) + 1; if (res.pass) st.nzok = (st.nzok || 0) + 1;
+    st.minutes += Math.min(secs, 1200) / 60; saveProgress(); updateDaily();
+    v.mode = 'result'; v.res = res; render(); window.scrollTo(0, 0);
+  }
+  async function regradeNaze(id) {
+    var n = nzById(id), c = flowQOf(id), t = c && c.tries && c.tries[c.tries.length - 1]; if (!n || !t || !t.pending) { render(); return; }
+    var v = xv = { type: 'naze', id: id, mode: 'grading', text: t.text }; render();
+    var judge = await judgeWithClaude(L.nazeTopic(n), t.text, 'waseda'), res = L.nazeGrade(n, t.text, judge);
+    if (!res.pending) {
+      var u = JSON.parse(JSON.stringify(t)); u.pending = false; u.score = res.score; u.pass = res.pass; u.miss = res.miss; u.wrong = res.wrongs;
+      progress.flow = L.nazeRecord(flowDoc(), id, u, true);
+    }
+    saveProgress(); v.mode = 'result'; v.res = res; render();
+  }
+  function nazeView() {
+    var root = h('div'), n = nzById(xv.id);
+    root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '「なぜ」を書く(' + n.kind + ')' }), h('p', { class: 'q', text: n.q })));
+    if (xv.mode === 'grading') { root.appendChild(h('p', { class: 'muted', text: '採点中…' })); return root; }
+    if (xv.mode === 'write') {
+      if (xv.notice) root.appendChild(h('p', { class: 'warn', text: xv.notice }));
+      root.appendChild(h('p', { class: 'muted', text: '貼り付けはできません。途中で別の画面に移ると書き直しです。' }));
+      var ta = h('textarea', { class: 'nz', 'aria-label': '答えを書く', spellcheck: 'false' }), cnt = h('p', { class: 'cnt', role: 'status' }), go = btn('提出する', function () { if (!go.disabled) submitNaze(); });
+      var upd = function () { var k = L.nazeLen(xv.text); cnt.textContent = k + ' / ' + n.max + '字' + (k > n.max ? '(' + (k - n.max) + '字こえています)' : ''); cnt.className = 'cnt' + (k > n.max ? ' ng' : ''); go.disabled = !k || k > n.max; };
+      ta.value = xv.text; noPaste(ta); ta.addEventListener('input', function () { xv.text = ta.value; upd(); }); upd();
+      root.appendChild(ta); root.appendChild(cnt); root.appendChild(h('div', { class: 'bar' }, go)); return root;
+    }
+    var r = xv.res, open = L.nazeOpen(flowQOf(n.id)), c = h('div', { class: 'card' });
+    c.appendChild(h('p', { class: 'big', text: r.pending ? '採点待ち' : r.score + ' 点 ' + (r.pass ? '合格' : '不合格') }));
+    if (r.pending) c.appendChild(h('p', { text: '要素の語だけの仮の点は ' + r.provisional + ' / 60 です。' + (XSV ? '説明は、Claude の版の「時の糸」を開いた時に採点します。' : '説明は、次の日の「きょう」から採点できます。') }));
+    r.keys.forEach(function (k) { c.appendChild(h('p', { class: k.hit || k.ai ? 'ok' : 'ng', text: (k.hit || k.ai ? '○ ' : '× ') + k.k + (r.pending ? '' : k.ai ? '' : k.hit ? '(語はあるが、説明が足りない)' : '(書けていない)') })); });
+    r.wrongs.forEach(function (w) { c.appendChild(h('p', { class: 'ng', text: '事実の間違い(5点引き):「' + w.evidence + '」 ' + w.reason })); });
+    root.appendChild(c);
+    root.appendChild(h('p', { text: 'あなた:' + xv.text }));
+    if (open) { // 1回目で不合格:お手本を見せずに、もう1回
+      root.appendChild(h('p', { class: 'muted', text: 'お手本は隠します。もう1回だけ書いてください。' }));
+      root.appendChild(btn('書き直す', function () { startNaze(n.id); })); return root;
+    }
+    if (!r.pending) {
+      root.appendChild(h('h2', { text: 'お手本' })); root.appendChild(h('div', { class: 'model', text: n.model }));
+      if (n.pt) root.appendChild(h('p', { class: 'note', text: '落としやすい点:' + n.pt }));
+      if (n.src) root.appendChild(h('p', { class: 'note', text: n.src }));
+    }
+    root.appendChild(btn('つぎへ', leaveExtra));
+    return root;
+  }
+
   /* ---------- 進み具合 ---------- */
   function statsTab() {
     var root = h('div'), ls = lessonsList(), total = ls.length; root.appendChild(h('h1', { text: '進み具合' }));
     root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: progress.lessonDone + ' / ' + total + ' 本' }),
       h('div', { class: 'progress' }, h('i', { style: 'width:' + Math.round(100 * progress.lessonDone / total) + '%' }))));
-    var fin = L.projectFinish(total - progress.lessonDone, Math.max(plan.perDay, 1), today(), plan.offDays);
-    root.appendChild(h('p', { text: '一巡が終わる見込み:' + (progress.lessonDone >= total ? '終わりました' : fin || '?') + '(1日' + plan.perDay + '本のとき)' }));
+    ensureDay(); var st0 = progress.step, per = st0.target || Math.max(plan.perDay, 1); // きょうの本数で数える
+    var fin = L.projectFinish(total - (st0.startLesson == null ? progress.lessonDone : st0.startLesson), per, today(), plan.offDays);
+    root.appendChild(h('p', { text: '一巡が終わる見込み:' + (progress.lessonDone >= total ? '終わりました' : fin || '?') + '(きょうと同じ1日' + per + '本のとき)' }));
     var ph = phaseNow(), rs = progress.rounds || {};
     root.appendChild(h('h2', { text: '今の周:' + ph.label }));
     if (ph.name === 'r1') root.appendChild(h('p', { text: '1周目 ' + progress.lessonDone + ' / ' + total }));
@@ -3577,7 +4237,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       if (ph.name === 'r3' || ph.name === 'final') root.appendChild(h('p', { text: '×の残り ' + xl0 + '個' }));
     }
     var ck = (progress.checks || {})[L.DATES.CHECK];
-    root.appendChild(h('p', { text: '8割チェック(2月1日):' + (ck ? ck.score + ' / ' + ck.n + (ck.pass ? '  合格' : '  不合格') : 'まだ') }));
+    root.appendChild(h('p', { text: '用語の確認(2月1日):' + (ck ? ck.score + ' / ' + ck.n + (ck.pass ? '  合格' : '  不合格') : 'まだ') }));
     root.appendChild(h('h2', { text: '章ごとの本数' }));
     var t1 = h('table', { class: 't' });
     Object.keys(INDEX.chapters).forEach(function (ch) {
@@ -3599,12 +4259,12 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (xl.length) root.appendChild(h('p', { class: 'note', text: '×の授業:' + xl.map(function (l) { return l.no; }).join('、') }));
     var rv = L.revVideos(INDEX.vorder, progress.lessonDone); // 題の after ではなく try\video_order.json の順と授業番号
     if (rv.length) {
-      root.appendChild(h('h2', { text: 'PCで見られる復習動画' })); root.appendChild(h('p', { class: 'note', text: '範囲を見終えたもの(見る順)' }));
+      root.appendChild(h('h2', { text: canPlay() ? '復習動画' : 'PCで見られる復習動画' })); root.appendChild(h('p', { class: 'note', text: '範囲を見終えたもの(見る順)。' + (canPlay() ? '「再生」でここで見られます(スマホでも)。' + (XSV ? L.VIDEO_SIZE + '。' : '') + 'PCの' : '') + '置き場所:' + L.VIDEO_PLACE }));
       var box4 = h('div');
       rv.forEach(function (x) {
         var seen = !!((progress.vid || {})[x.v] || {}).seen, pl = L.pageLabel(INDEX.vpages && INDEX.vpages[x.v]);
         box4.appendChild(h('div', { class: 'vrow' },
-          h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: [x.after + '本目の後', pl].filter(Boolean).join('・') })),
+          h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: [x.after + '本目の後', pl].filter(Boolean).join('・') }), playBtn(x.v)),
           small('まだ', function () { setSeen(x.v, false); }, !seen), small('見た', function () { setSeen(x.v, true); }, seen)));
       });
       root.appendChild(box4);
@@ -3654,6 +4314,7 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
     if (t === 'flow' && tab === 'flow' && !fv) { nv.screen = 'big'; nv.open = null; } // もう一度押すと大きな年表へ
     if (t !== 'flow') nv.ret = null; // 下の切り替えで問題の画面へ行った時は、戻り先を忘れる
     if (t !== 'hakushi') invalidateWriting();
+    if (t !== 'today') invalidateNaze();
     tab = t; if (t !== 'hakushi' && hview && hview.mode !== 'idle') { /* 結果は残す */ }
     render(); window.scrollTo(0, 0);
   }
@@ -3669,6 +4330,33 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       if (XSV) main.appendChild(h('p', { class: 'muted pad', text: '版 ' + (XSV.version || '') + ' ・ ' }, h('a', { href: '../', text: '入口へ' })));
     } catch (e) { main.appendChild(h('p', { class: 'warn', text: '画面を作れませんでした:' + e.message })); console.error(e); }
     var ta = main.querySelector('textarea'); if (ta && hview && hview.mode === 'writing' && !hview.confirm) { /* フォーカスは奪わない */ }
+  }
+
+  function typing() { return !!(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName)); }
+
+  /* ---------- 別の端末の記録を合わせる(画面は変えない) ---------- */
+  function onSession() { return !!S && tab === (S.owner === 'free' ? 'quiz' : 'today'); }
+  function takeProgress(d) {
+    var own = S && S.owner === 'today', m = L.mergeProgress(progress, d, { session: own && S.items ? sessionToSave() : null, test: own && S.keys && !S.done ? testToSave() : null });
+    progress = m.p; Store.docs['progress/main'] = progress; Store.saved['progress/main'] = JSON.stringify(d); hak = {};
+    if (S && S.undo) S.undo.forEach(function (u) { if (u.prog) u.prog = L.progSnap(progress); }); // 「1つ戻す」で、届いた記録まで戻さない
+    if (view && view.undoS) view.undoS = null;
+    if (m.more) saveProgress();
+  }
+  async function pullCards(t) {
+    var p = 'cards/' + t, i, snap;
+    for (i = 0; i < 20; i++) { // こちらの保存の途中なら、終わってから読む
+      if (!Store.pending(p)) {
+        snap = await db.doc(p).get();
+        if (snap && !snap.exists && snap.metadata && snap.metadata.fromCache) return;
+        if (!Store.pending(p)) break;
+      }
+      await new Promise(function (r) { setTimeout(r, 300); });
+    }
+    if (i === 20) return;
+    var rem = snap && snap.exists ? JSON.parse(JSON.stringify(snap.data())) : {}, m = L.mergeCards(cardDocs[t], rem, myCards);
+    cardDocs[t] = m.doc; Store.docs[p] = m.doc; Store.saved[p] = JSON.stringify(rem);
+    if (m.up) Store.save(p, m.doc);
   }
 
   /* ---------- 起動 ---------- */
@@ -3691,13 +4379,13 @@ table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 6px;vertical-
       if (progress.step.session) await resumeSession();
       if (db) {
         try {
-          db.doc('plan/current').onSnapshot(function (s) { if (s && s.exists) { plan = L.normPlan(s.data()); if (!(hview && hview.mode === 'writing') && document.activeElement && document.activeElement.tagName !== 'INPUT') render(); } });
+          db.doc('plan/current').onSnapshot(function (s) { if (s && s.exists) { plan = L.normPlan(s.data()); if (!(hview && hview.mode === 'writing') && !(xv && xv.type === 'naze') && document.activeElement && document.activeElement.tagName !== 'INPUT') render(); } });
           db.doc('progress/main').onSnapshot(function (s) {
             if (!s || !s.exists || Store.pending('progress/main')) return;
             var d = JSON.parse(JSON.stringify(s.data())); if ((d._t || 0) <= (progress._t || 0)) return;
-            if (S || (hview && hview.mode === 'writing') || (document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) return;
-            progress = L.normProgress(d); Store.docs['progress/main'] = progress; Store.saved['progress/main'] = JSON.stringify(d); hak = {};
-            Promise.all((d.touched || []).map(async function (t) { if (!Store.pending('cards/' + t)) cardDocs[t] = (await Store.load('cards/' + t)) || {}; })).then(function () { if (!S && !(hview && hview.mode === 'writing')) render(); }).catch(function () { });
+            if (!L.takeRemote({ session: !!S, writing: !!(hview && hview.mode === 'writing'), extra: !!xv, typing: typing() })) return;
+            takeProgress(d);
+            Promise.all(progress.touched.map(pullCards)).then(function () { if (!onSession() && !(hview && hview.mode === 'writing') && !typing()) render(); }).catch(function () { });
           });
         } catch (e) { /* 同期なしでも動く */ }
       }
