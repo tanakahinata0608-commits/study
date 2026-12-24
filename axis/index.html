@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"axis","version":"9ad9ef39b2ba"};</script>
+<script>window.XS_CONF={"app":"axis","version":"916ec1771969"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -555,6 +555,16 @@ table.t td:nth-child(n+2){white-space:nowrap}
 .bar.three .btn{flex:1 1 0;background:var(--card)}
 .btn.j.o{color:var(--ok)}.btn.j.t{color:var(--tri)}.btn.j.x{color:var(--ng)}
 .keyrow{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0}
+.oq{line-height:2.5}
+.slot{border-bottom:2px solid var(--accent);padding:4px 6px;margin:0 2px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.pw{min-height:40px;padding:2px 9px;margin:2px 3px;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:1.1rem;line-height:1.6;cursor:pointer;font-family:system-ui,"Segoe UI",sans-serif}
+.caret{display:inline-block;width:3px;height:1.3em;margin:0 3px;background:var(--red);vertical-align:middle}
+.tile.tap{cursor:pointer;min-height:48px}.tile.tap.used{cursor:default}
+.tile .num{display:inline-block;margin-right:8px;font-size:14px;color:var(--sub)}
+button.small[disabled]{opacity:.45;cursor:default}
+.mine .pill{font-size:14px}
+.fillin{font-weight:700;text-decoration:underline;text-underline-offset:3px}
+@media (hover:none){.tile .num,.kbdhelp{display:none}}
 
 </style>
 </head>
@@ -651,6 +661,31 @@ table.t td:nth-child(n+2){white-space:nowrap}
   };
   L.markOf = function (correct, confident) { return !correct ? 'x' : confident ? 'o' : 't'; };
 
+  /* ---------- 並びかえ(整序) ---------- */
+  function normW(s) { return norm(String(s).replace(/[,.?!]/g, ' ')); }
+  // 問題文を「前・空所・後ろ」に分ける。ans は空所に入る正解だけ、miss は本で足りない語(1語不足)
+  L.orderParts = function (q) {
+    var s = String(q.q || ''), re = /\(([^()]*)\)/g, m, g = null, key = (q.words || []).map(normW).join('|');
+    while ((m = re.exec(s))) if (m[1].split(/\s*[\/,]\s*/).map(normW).join('|') === key || m[1].split(/\s*\/\s*/).map(normW).join('|') === key) g = m;
+    if (!g) return null;
+    var pre = s.slice(0, g.index), post = s.slice(g.index + g[0].length), b = /(?:\(\s\)\s?)+/.exec(pre);
+    if (b) { post = ' ' + pre.slice(b.index + b[0].length).trim() + post; pre = pre.slice(0, b.index); } // 空所が別に印刷されている形
+    var a = String(q.ans || ''), ms = /\(([^)]*)不足\)/.exec(a);
+    var core = a.replace(/\s*\([^)]*\)/g, '').trim();
+    if (/^\s*[.?!]/.test(post)) core = core.replace(/[.?!]+$/, '');
+    return { pre: pre, post: post, ans: core, miss: ms ? ms[1].trim() : '' };
+  };
+  // 並べた語を正解と比べる。good は頭から合っている語の数
+  L.orderCheck = function (picked, ans) {
+    var a = normW(ans), acc = '', good = 0, i, t;
+    for (i = 0; i < picked.length; i++) {
+      t = (acc ? acc + ' ' : '') + normW(picked[i]);
+      if (a !== t && a.indexOf(t + ' ') !== 0) break;
+      acc = t; good++;
+    }
+    return { good: good, ok: good === picked.length && acc === a };
+  };
+
   /* ---------- 本の印(**太字** ‹赤字› __下線__ →[リンク]) ---------- */
   L.parseMarkup = function (s) {
     s = String(s == null ? '' : s);
@@ -701,6 +736,14 @@ table.t td:nth-child(n+2){white-space:nowrap}
     out.sort(function (a, b) { return a.due < b.due ? -1 : a.due > b.due ? 1 : a.n - b.n; });
     return out.map(function (x) { return x.n; });
   };
+  // 解き直しの順を混ぜる。日付と番号だけで決まるので、同じ日は開き直しても・取り消しても順が変わらない
+  function mixKey(n, today) {
+    var s = today + '#' + n, x = 2166136261, i;
+    for (i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 16777619);
+    x = Math.imul(x ^ (x >>> 16), 2246822507); x = Math.imul(x ^ (x >>> 13), 3266489909);
+    return (x ^ (x >>> 16)) >>> 0;
+  }
+  L.mix = function (nums, today) { return nums.slice().sort(function (a, b) { return mixKey(a, today) - mixKey(b, today) || a - b; }); };
   L.finWindow = function (today, exams) {
     var best = null;
     (exams || []).forEach(function (e) { var d = L.diffDays(today, e); if (d >= 1 && d <= FIN_WINDOW && (!best || d < best.daysLeft)) best = { exam: e, daysLeft: d }; });
@@ -977,8 +1020,8 @@ table.t td:nth-child(n+2){white-space:nowrap}
   }
   function queueFor(kind) {
     var t = today(), recs = allRecs(), d = progress.day;
-    if (kind === 'review') return L.dueReviews(recs, t);
-    if (kind === 'fin') return d.finNums.filter(function (n) { var r = recs[n]; return r && r.st === 'fin' && (!r.due || r.due <= t); });
+    if (kind === 'review') return L.mix(L.dueReviews(recs, t), t);
+    if (kind === 'fin') return L.mix(d.finNums.filter(function (n) { var r = recs[n]; return r && r.st === 'fin' && (!r.due || r.due <= t); }), t);
     if (kind === 'new') return d.nums.filter(function (n) { return !recs[n]; });
     if (kind === 'test') return d.testNums.filter(function (n) { return d.testDone.indexOf(n) < 0; });
     return [];
@@ -1135,7 +1178,7 @@ table.t td:nth-child(n+2){white-space:nowrap}
     if (n == null) { endSession(); return; }
     var q = await ensureN(n);
     if (!q) { endSession(); return; }
-    Q = { n: n, q: q, stage: 'ask', memo: '', cause: '' };
+    Q = { n: n, q: q, stage: 'ask', memo: '', cause: '', pick: [], cur: 0 };
     var r = getRec(n); if (r && S.kind !== 'new') { Q.memo = r.memo || ''; Q.cause = r.cause || ''; }
     if (S.kind === 'new' || S.kind === 'practice') {
       var d = await ensureCh(chOf(n)), key;
@@ -1204,18 +1247,19 @@ table.t td:nth-child(n+2){white-space:nowrap}
     var shown = Q.stage !== 'ask', right = L.circNum(q.ans);
     // 章・Section の名前は答えのヒントになるので、答えを見たあとだけ出す
     v.appendChild(shown ? headerNode(q) : h('p', { class: 'meta', text: 'No.' + q.n + (q.type === 'error' ? ' · 誤りを選ぶ' : '') }));
-    v.appendChild(questionNode(q, shown));
+    var op = q.type === 'order' ? L.orderParts(q) : null;
+    if (op) orderNode(v, q, op, shown); else v.appendChild(questionNode(q, shown));
     if (q.type === 'choice') (q.ch || []).forEach(function (c, i) {
       v.appendChild(h('div', { class: 'opt' + (shown && i === right ? ' right' : ''), text: L.CIRC.charAt(i) + ' ' + c }));
     });
-    else if (q.type === 'order' && !/ \/ /.test(q.q)) { // 語が問題文に出ていない時だけ並べて見せる
+    else if (q.type === 'order' && !op && !/ \/ /.test(q.q)) { // 空所の形に直せない時の控え
       var tl = h('div', { class: 'tiles' });
       (q.words || []).forEach(function (w) { tl.appendChild(h('span', { class: 'tile', text: w })); });
       v.appendChild(tl);
     }
     if (!shown) { v.appendChild(bar(keyed(btn('答えを見る', reveal), 'show'))); return v; }
     /* 答えを見たあと */
-    v.appendChild(h('div', { class: 'ans' }, h('b', { text: '正解 ' }), ansText(q)));
+    v.appendChild(op ? orderAns(q, op) : h('div', { class: 'ans' }, h('b', { text: '正解 ' }), ansText(q)));
     v.appendChild(trNode(q));
     if (q.type === 'order' && q.ja && q.tr) v.appendChild(h('p', { class: 'muted', text: q.ja }));
     v.appendChild(explainNode(q));
@@ -1233,6 +1277,56 @@ table.t td:nth-child(n+2){white-space:nowrap}
     var b3 = bar(keyed(btn('×', function () { judge('x'); }, 'sec j x'), 'x'), keyed(btn('△', function () { judge('t'); }, 'sec j t'), 't'), keyed(btn('○', function () { judge('o'); }, 'sec j o'), 'o'));
     b3.className += ' three'; v.appendChild(b3);
     return v;
+  }
+  /* 並びかえ:語を押す(数字キー)と、文の空所に入っていく。Q.pick は語の番号の列、Q.cur は次に入る位置 */
+  function orderWords(q, op) { return (q.words || []).concat(op.miss ? ['(足りない語)'] : []); }
+  function putWord(i) { if (Q.pick.indexOf(i) >= 0) return; Q.pick.splice(Q.cur, 0, i); Q.cur++; render(); }
+  function takeWord(p) { if (p < 0 || p >= Q.pick.length) return; Q.pick.splice(p, 1); Q.cur = p; render(); } // 外した所に、次の語が入る
+  function orderNode(v, q, op, shown) {
+    if (q.ja) v.appendChild(h('p', { class: 'ja', text: q.ja }));
+    var ws = orderWords(q, op);
+    if (shown) {
+      if (!Q.pick.length) return;
+      // 足りない語の札は、正解の語が入ったものとして比べる
+      var ck = L.orderCheck(Q.pick.map(function (i) { return i < q.words.length ? ws[i] : op.miss; }), op.ans);
+      var me = h('p', { class: 'mine' }, h('span', { class: 'pill', text: 'あなたの並べ方' }));
+      Q.pick.forEach(function (i, k) { me.appendChild(h('span', { class: k < ck.good ? 'ok' : 'ng', text: ws[i] })); me.appendChild(document.createTextNode(' ')); });
+      v.appendChild(me);
+      v.appendChild(h('p', { class: 'muted', text: ck.ok ? (op.miss ? '並べ方は本の正解と同じです。足りない語は ' + op.miss + ' です。' : '本の正解と同じです。') : ck.good === Q.pick.length ? 'ここまでは合っています(途中まで)。' : ck.good ? '初めの' + ck.good + 'つは合っています。' : '初めから本の正解と違います。' }));
+      return;
+    }
+    var line = h('p', { class: 'q oq' }), slot = h('span', { class: 'slot' });
+    rich(line, op.pre);
+    function caret() { slot.appendChild(h('span', { class: 'caret', 'aria-hidden': 'true' })); }
+    Q.pick.forEach(function (i, p) {
+      if (p === Q.cur) caret();
+      slot.appendChild(h('button', { class: 'pw', type: 'button', text: ws[i], 'aria-label': ws[i] + ' を外す', onclick: function () { takeWord(p); } }));
+    });
+    if (Q.cur >= Q.pick.length) caret();
+    line.appendChild(slot); rich(line, op.post); v.appendChild(line);
+    var tl = h('div', { class: 'tiles' });
+    ws.forEach(function (w, i) {
+      var used = Q.pick.indexOf(i) >= 0;
+      tl.appendChild(h('button', { class: 'tile tap' + (used ? ' used' : ''), type: 'button', disabled: used, onclick: function () { putWord(i); } }, i < 10 ? h('span', { class: 'num', 'aria-hidden': 'true', text: String((i + 1) % 10) }) : null, w));
+    });
+    v.appendChild(tl);
+    v.appendChild(h('div', { class: 'topbtn' }, h('button', { class: 'small', type: 'button', text: '1つ戻す', disabled: !Q.cur, onclick: function () { takeWord(Q.cur - 1); } }), h('button', { class: 'small', type: 'button', text: '全部戻す', disabled: !Q.pick.length, onclick: function () { Q.pick = []; Q.cur = 0; render(); } })));
+    v.appendChild(h('p', { class: 'muted kbdhelp', text: '数字キー:語を入れる / BackSpace:1つ戻す / ← →:入れる場所を動かす' }));
+  }
+  function orderAns(q, op) {
+    var pre = op.pre.slice(op.pre.lastIndexOf('\n') + 1), note = /\([^)]*(?:不要|不足)\)/.exec(q.ans);
+    var a = h('div', { class: 'ans' }, h('b', { text: '正解 ' }));
+    rich(a, pre); a.appendChild(h('span', { class: 'fillin', text: op.ans })); rich(a, op.post);
+    if (note) a.appendChild(h('span', { class: 'muted', text: ' ' + note[0] }));
+    return a;
+  }
+  function orderKey(c) { // 並びかえの画面だけのキー。使ったら true
+    var op = Q.q.type === 'order' && Q.stage === 'ask' ? L.orderParts(Q.q) : null, m = /^(?:Digit|Numpad)(\d)$/.exec(c), i;
+    if (!op) return false;
+    if (m) { i = (+m[1] + 9) % 10; if (i < orderWords(Q.q, op).length) putWord(i); return true; }
+    if (c === 'Backspace') { takeWord(Q.cur - 1); return true; }
+    if (c === 'ArrowLeft' || c === 'ArrowRight') { Q.cur = Math.max(0, Math.min(Q.pick.length, Q.cur + (c === 'ArrowLeft' ? -1 : 1))); render(); return true; }
+    return false;
   }
   function readCol() { var c = Q.col; progress.seenCols[c.col + c.no] = 1; saveProgress(); Q.stage = 'ask'; lastTick = Date.now(); render(); window.scrollTo(0, 0); }
   function leaveSummary() { S.summarySeen = 0; step(); }
@@ -1279,6 +1373,7 @@ table.t td:nth-child(n+2){white-space:nowrap}
     if (Q.stage === 'shown') f = c === keys.o ? function () { judge('o'); } : c === keys.t ? function () { judge('t'); } : c === keys.x ? function () { judge('x'); } : null;
     else if (c === keys.show) f = Q.stage === 'ask' ? reveal : Q.stage === 'col' ? readCol : Q.stage === 'summary' ? leaveSummary : null;
     else if (c === keys.undo && Q.stage === 'ask' && undoInfo) f = undoJudge;
+    if (!f && !e.shiftKey && Q.stage === 'ask' && (e.repeat ? /^(Digit|Numpad\d|Backspace|Arrow(Left|Right))/.test(c) && Q.q.type === 'order' : orderKey(c))) { e.preventDefault(); return; }
     if (!f && !(Q.stage === 'done' && c === keys.show)) return;
     e.preventDefault(); if (f && !e.repeat) f(); // 押しっぱなしでは進めない
   });
