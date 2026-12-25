@@ -160,7 +160,7 @@ async function readHeader(file) {
     throw err('BAD_FILE');
   }
   const inFile = (r) => Array.isArray(r) && isInt(r[0]) && isInt(r[1]) && r[1] > 0 && base + r[0] + r[1] <= file.size;
-  const good = h && h.app === 'koromocho' && h.format === 1 && typeof h.backupId === 'string' && isInt(h.exportedAt)
+  const good = h && h.app === 'koromocho' && (h.mode === 'add' ? h.format === 2 : h.format === 1) && typeof h.backupId === 'string' && isInt(h.exportedAt)
     && isInt(h.part) && isInt(h.parts) && h.part >= 1 && h.part <= h.parts && Array.isArray(h.photos)
     && h.photos.every((p) => p && typeof p.id === 'string' && p.id && inFile(p.full) && inFile(p.thumb))
     && (h.part === 1) === !!h.records;
@@ -220,6 +220,7 @@ const isJpeg = (buf) => {
 export async function importFiles(files, onProgress, { allowMissing = false } = {}) {
   const { first, list } = await readAll([...files]);
   if (list.length < first.parts && !allowMissing) throw err('MISSING_PARTS');
+  const add = first.mode === 'add'; // 今の記録を残して足すだけのファイル(format 2。前の版のアプリは読まずに断る)
   const b = repo.getBackend();
   const total = list.reduce((s, x) => s + x.h.photos.length, 0);
   const before = new Set(await b.getAllKeys('photos'));
@@ -236,6 +237,7 @@ export async function importFiles(files, onProgress, { allowMissing = false } = 
           const full = await read(p.full);
           const thumb = await read(p.thumb);
           done++;
+          if (add && before.has(p.id)) continue; // 前に足した写真(回転などの手直し)はそのまま残す
           if (!isJpeg(full) || !isJpeg(thumb)) continue; // 1枚の傷みで全体をあきらめない(missingPhotos に数える)
           ops.push(...repo.photoPutOps({ id: p.id, full, thumb, w: p.w, h: p.h, createdAt: p.createdAt }));
           if (!before.has(p.id)) added.push(p.id);
@@ -245,7 +247,10 @@ export async function importFiles(files, onProgress, { allowMissing = false } = 
         onProgress?.(done, total);
       }
     }
-    if (list[0].h.records) await repo.replaceRecords(list[0].h.records, first.exportedAt);
+    if (list[0].h.records) {
+      if (add) await repo.addRecords(list[0].h.records);
+      else await repo.replaceRecords(list[0].h.records, first.exportedAt);
+    }
   } catch (e) {
     // 記録は元のまま。足しかけた写真を片付けて場所を空ける(片付けの失敗で元の理由を隠さない)
     try {

@@ -180,11 +180,12 @@ export async function mount(el) {
     const missing = Math.max(0, check.parts - check.found.length);
     const ok = await confirmDialog({
       title: '読み込みますか?',
-      message: (check.hasRecords ? 'いまの服とコーデの記録は、ファイルの中身に入れ替わります。'
+      message: (check.mode === 'add' ? 'いまの服とコーデは残したまま、ファイルの服を足します。'
+        : check.hasRecords ? 'いまの服とコーデの記録は、ファイルの中身に入れ替わります。'
         : '1個目のファイル(名前に 01of が付いたもの)が無いので、足りない写真だけを足します。いまの服とコーデの記録は変わりません。')
         + ` 写真 ${check.photoCount}枚。`
         + (missing ? ` 注意: ${check.parts}個のうち${missing}個のファイルが選ばれていません。その分の写真は入りません。` : ''),
-      okLabel: '読み込む', danger: true,
+      okLabel: check.mode === 'add' ? '足す' : '読み込む', danger: check.mode !== 'add',
     });
     if (!ok || !alive) return undefined;
 

@@ -178,6 +178,42 @@ export async function replaceRecords(records, exportedAt) {
   notify(...RECORD_STORES);
 }
 
+/**
+ * 今の記録を残したまま足す(1つのトランザクション)。タグとブランドは同じ名前の物に合わせる。
+ * もう入っている id の服とコーデは飛ばすので、同じファイルを2回読んでも増えず、手直しも消えない。
+ */
+export async function addRecords(records) {
+  await exclusive(async () => {
+    const ops = [];
+    const match = (store, same, extra) => {
+      const ids = new Map();
+      const known = [...mem[store].values()];
+      for (const r of records[store]) {
+        let hit = known.find((k) => same(k, r));
+        if (!hit) {
+          hit = { ...r, ...extra(r, known) };
+          known.push(hit);
+          ops.push({ store, put: hit });
+        }
+        ids.set(r.id, hit.id);
+      }
+      return (id) => ids.get(id) ?? null;
+    };
+    const tagId = match('tags', (a, b) => a.kind === b.kind && a.name === b.name, (r, known) => ({
+      sortIndex: known.filter((k) => k.kind === r.kind).reduce((m, k) => Math.max(m, k.sortIndex + 1), 0) }));
+    const brandId = match('brands', (a, b) => a.name === b.name, () => ({}));
+    const tagIds = (r) => r.tagIds.map(tagId).filter(Boolean);
+    const items = records.items.filter((i) => !mem.items.has(i.id)).sort(compareManual);
+    const top = listItems()[0]?.sortIndex ?? 0;
+    items.forEach((i, n) => ops.push({ store: 'items', put: {
+      ...i, tagIds: tagIds(i), brandId: i.brandId && brandId(i.brandId), sortIndex: top - items.length + n } }));
+    for (const c of records.coords) if (!mem.coords.has(c.id)) ops.push({ store: 'coords', put: { ...c, tagIds: tagIds(c) } });
+    if (ops.length) await backend.batch(ops);
+    await load();
+  });
+  notify(...RECORD_STORES);
+}
+
 // ---- アイテム ----
 export function listItems() {
   itemOrder ??= [...mem.items.values()].sort(compareManual);

@@ -3,7 +3,7 @@
 // - 新しい版は待たせておき、画面の「更新があります」を押すか、アプリを閉じて開き直した時に切り替わる。
 // - 受け持つのは自分のフォルダの FILES だけ。同じ場所のほかのアプリの控えには触らない。
 /* FILES-BEGIN */
-const VERSION = '9c316ca2d9';
+const VERSION = 'ec4c242c63';
 const FILES = {
   "css/base.css": "41c33019386dad9b",
   "css/parts.css": "3df3fed2e962d5f7",
@@ -13,13 +13,13 @@ const FILES = {
   "icons/icon-512.png": "357d8b61980e0372",
   "index.html": "dddef8748286099c",
   "js/app.js": "d302083f70cf274c",
-  "js/core/backup.js": "99801fb5e9262195",
+  "js/core/backup.js": "d94062441e7f4347",
   "js/core/calc.js": "fe23b1a9af3f308e",
   "js/core/dates.js": "080f9798034dd4e3",
   "js/core/db.js": "67870d3957b173c9",
   "js/core/images.js": "691228ab26e9eb2b",
   "js/core/memdb.js": "1dedf64ecbfacadf",
-  "js/core/repo.js": "5c63de3c56b9c995",
+  "js/core/repo.js": "d115dd6599f220fc",
   "js/data/presets.js": "03abff1b523fd771",
   "js/screens/coord-edit.js": "6aa31c17441a3644",
   "js/screens/coords.js": "3dbb1039c65c3492",
@@ -28,7 +28,7 @@ const FILES = {
   "js/screens/item-edit.js": "68c38ac6b5d5c4fb",
   "js/screens/manage.js": "374aaec924704168",
   "js/screens/reorder.js": "ea74bcc7a52db78e",
-  "js/screens/settings.js": "1de6de51e58bacc6",
+  "js/screens/settings.js": "811bc4536dbfea38",
   "js/ui/components.js": "b41b9161ea0d39a2",
   "js/ui/dom.js": "d77ce568cc37e1cd",
   "js/ui/icons.js": "59a3ca9c57940dd9",
