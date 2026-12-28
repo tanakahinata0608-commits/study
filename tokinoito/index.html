@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"26f81097b7d9"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"0dd1dd2dac35"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -710,7 +710,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     return { target: Math.min(target, remaining), remaining: remaining, behind: behind, finish: finish };
   };
   /* 12/28 1周目の1日の量を、本数ではなく所要時間でそろえる(本人の指示)。
-     授業ごとに 動画+一問一答+その後の白紙・世紀・章テスト・復習動画 の時間を出し、
+     授業ごとに 動画+一問一答+その後の白紙・世紀・章テスト・復習動画(その日の夜に見る分も) の時間を出し、
      roundEnd までに終わる「1日の時間」の一番小さい値を探して、今日はその時間に入る本数にする。
      返り値は dailyTarget と同じ形+secs(今日の見込み)・per(1日の目安)。ctx は makeCtx と同じもの(dueAll=期限の来た復習の数) */
   L.timeTarget = function (ctx0) {
@@ -983,7 +983,7 @@ button.small.vplay{margin:4px 8px 4px 0}
       evN += ids.length;
       if (!seen[no] && !done['video:' + no]) tasks.push({ key: 'video:' + no, type: 'video', no: no, lesson: ls, nq: ids.length });
       if (ids.length && !done['quiz:' + no]) tasks.push({ key: 'quiz:' + no, type: 'quiz', no: no, ids: ids });
-      (vt.after[p] || []).forEach(function (t) { tasks.push(t); }); // その授業の問題の後(白紙の前)
+      (vt.after[p] || []).forEach(function (t) { tasks.push(t); }); // 前の日までの動画を、授業の間に
       var idx = p - startLesson;
       if (idx % 4 === 0 && p < maxNo && !done['break:' + no]) tasks.push({ key: 'break:' + no, type: 'break', no: no });
       topicTasks(p); centuryTasks(p);
@@ -1267,7 +1267,6 @@ button.small.vplay{margin:4px 8px 4px 0}
     var dt = step.rTag === L.dayTag(ph) && step.rTarget != null ? { mode: step.rMode, target: step.rTarget, behind: !!step.rBehind } : L.dayTarget({ today: ctx.today, plan: ctx.plan, progress: pg, lessons: ctx.lessons, info: ctx.info, cards: ctx.cards, phase: ph });
     var ex = exOf(ctx, ph, dt.mode); extraTasks(ctx, tasks, ex);
     var vt = L.videoTasks(L.inOrder(ctx), pg.lessonDone || 0, pg.lessonDone || 0);
-    vt.head.forEach(function (t) { tasks.push(t); });
     if (L.checkNeeded(ctx.today, ph, pg)) tasks.push({ key: 'check', type: 'check' });
     var early = 0; ctx.lessons.forEach(function (l) { if (l.ch < LATE_CH) early = Math.max(early, l.no); }); // 近世までの最後の授業
     var fullN = L.fullToday(pg, ctx.today), fullMore = 0, tmN = 0;
@@ -1321,6 +1320,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     if (ph.name === 'waseda') { // 一度で言えた★3を、1日40問ずつもう一度(ほかの問題の後)
       sum += pushItems(tasks, 'once', L.onceItems(ctx, ONCE_DAY - (step.oDone || 0) - (ex.cutO || 0), inQ), ONCE_GROUP);
     }
+    tasks = L.spreadVideos(tasks, vt.head, dt.mode === 'round' && key ? step.rDone || 0 : (step.xDone || []).length);
     vt.tail.forEach(function (t) { tasks.push(t); });
     return { tasks: tasks, next: tasks[0] || null, target: dt.target, startLesson: 0, remainLessons: 0, remainQ: sum, phase: ph, mode: dt.mode };
   }
@@ -2220,7 +2220,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   /* ---------- 12/24 復習動画を流れに入れる ----------
      progress.vid = {"08":{seen,u,f,r}, later:{"09":{d,n,r,u}}, from:{n,at,u}, q:{日付:{区切り:[解いた数,正解数]}}}
      from=この機能を入れた時に終えていた授業。f=流れで見た / r=「もう一度見るとよい」で出た */
-  var VID_MAX = 2, VID_WEAK_N = 10, VID_WEAK_RATE = 0.6, VID_WEAK_DAYS = 3;
+  var VID_MAX = 6, VID_WEAK_N = 10, VID_WEAK_RATE = 0.6, VID_WEAK_DAYS = 3;
   L.VID_MAX = VID_MAX;
   function vidCopy(vid) { var r = {}, k; for (k in (vid || {})) r[k] = vid[k]; return r; }
   L.vidStart = function (vid, lessonDone, today, now) { // 初回だけ。変えた時は新しい記録、そうでなければ null
@@ -2259,64 +2259,61 @@ button.small.vplay{margin:4px 8px 4px 0}
     return Object.keys(sum).filter(function (k) { return sum[k][0] >= VID_WEAK_N && sum[k][1] / sum[k][0] < VID_WEAK_RATE; })
       .sort(function (a, b) { return (sum[a][1] / sum[a][0] - sum[b][1] / sum[b][0]) || (a < b ? -1 : 1); });
   };
-  /* 動画の画面に出すもの(12/28)。now=今の範囲でまだ見ていない / old=流れに入れる前に通り過ぎて、まだ見ていない /
+  /* 動画の画面に出すもの(12/28)。now=今の範囲でまだ見ていない(night=今日の授業の分で今夜見る / left=前の日までの残りで、今日の流れにも出る) / old=流れに入れる前に通り過ぎて、まだ見ていない /
      again=見たけれど、最近その範囲の正答率が低い / next=この後の授業で見られるようになるもの(近い順) / seen=見たもの */
   L.videoPlan = function (ctx0) {
-    var ctx = L.inOrder(ctx0), pg = ctx.progress || {}, vid = pg.vid || {}, vo = ctx.vorder || {}, done = pg.lessonDone || 0, from = vid.from ? vid.from.n : 0, r = { now: [], old: [], again: [], next: [], seen: [], min: 0 };
+    var ctx = L.inOrder(ctx0), pg = ctx.progress || {}, vid = pg.vid || {}, vo = ctx.vorder || {}, done = pg.lessonDone || 0, from = vid.from ? vid.from.n : 0, r = { now: [], night: [], left: [], old: [], again: [], next: [], seen: [], min: 0, nightMin: 0 }, first = (pg.step || {}).startLesson == null || pg.step.startLesson > done ? done : pg.step.startLesson;
     (vo.order || []).forEach(function (v) {
       var a = vo.after[v], x = { v: v, after: ctx0.vorder.after[v], p: a, len: (ctx.vlen || {})[v] || 0 }; if (typeof a !== 'number') return;
-      if ((vid[v] || {}).seen) { x.at = vid[v].seen; r.seen.push(x); } else if (a > done) r.next.push(x); else if (a > from) r.now.push(x); else r.old.push(x);
+      if ((vid[v] || {}).seen) { x.at = vid[v].seen; r.seen.push(x); } else if (a > done) r.next.push(x); else if (a > from) { r.now.push(x); (a > first ? r.night : r.left).push(x); } else r.old.push(x);
     });
     L.weakSections(vid, ctx.today).forEach(function (sid) {
       (ctx.nen || []).forEach(function (s) { if (s.id === sid) (s.v || []).forEach(function (v) { r.seen.forEach(function (x) { if (x.v === v && x.at !== ctx.today && r.again.indexOf(x) < 0) r.again.push(x); }); }); });
     });
     r.next = r.next.map(function (x, i) { return [x, i]; }).sort(function (a, b) { return (a[0].p - b[0].p) || (a[1] - b[1]); }).map(function (x) { return x[0]; });
-    r.min = r.now.reduce(function (s, x) { return s + x.len; }, 0);
+    r.min = r.now.reduce(function (s, x) { return s + x.len; }, 0); r.nightMin = r.night.reduce(function (s, x) { return s + x.len; }, 0);
     return r;
   };
   // 最後まで来た時に「見た」にしてよいか。飛ばしただけの時は記録しない
   L.videoEnough = function (watched, dur) { return dur > 0 && watched >= dur * 0.7; };
-  // 今日の流れに出す復習動画。返り値 {head:[最初に], after:{授業番号:[その問題の後]}, tail:[最後に]}
-  // lessonDone=終えた授業、maxNo=今日進む最後の授業
+  /* 今日の流れに出す復習動画(12/29 本人の希望)。今日終えた授業の動画は「今夜見る」(L.videoPlan の night)に回し、流れには出さない。
+     前の日までの授業の動画で、まだ見ていないものを、今日の授業(maxNo まで)の間に等しく散らす。正答率の低い範囲の「見ていない動画」も1日1本。
+     返り値 {head:[もう出してよい], after:{授業の順番:[その問題の後]}, tail:[「あとで」にしたもの]}。t.i・t.m=何番目・全部で何本(2周目以降の散らし方に使う)
+     見終えた分も数に入れておくので、途中で場所が動かない。lessonDone=終えた授業、maxNo=今日進む最後の授業 */
   L.videoTasks = function (ctx, lessonDone, maxNo) {
     var stp = (ctx.progress || {}).step || {}, first = stp.startLesson == null ? lessonDone : stp.startLesson; // これより後の授業が、今日の範囲
     var res = { head: [], after: {}, tail: [] }, vid = (ctx.progress || {}).vid || {}, vo = ctx.vorder;
     if (!vo || !vo.order) return res;
-    var after = vo.after || {}, later = vid.later || {}, today = ctx.today, used = 0, recUsed = false, list = [], picked = {};
-    vo.order.forEach(function (v) {
-      var e = vid[v], l = later[v];
-      if (e && e.seen === today) { if (e.f) used++; if (e.r) recUsed = true; }
-      if (l && l.d) {
-        if (l.r && l.d === today) recUsed = true;
-        if (l.d === today && l.n >= 2) used++; // 2回目の「あとで」は翌日まで出さない
-        else { picked[v] = 1; list.push({ v: v, rec: !!l.r, where: l.d === today ? 'tail' : 'head', pri: 0 }); }
-        picked[v] = 1;
-      }
+    var after = vo.after || {}, later = vid.later || {}, today = ctx.today, from = vid.from ? vid.from.n : null, list = [], picked = {}, rec = null;
+    function seenBefore(v) { var e = vid[v]; return !!(e && e.seen && e.seen !== today); }
+    function add(v, r) { picked[v] = 1; list.push({ v: v, rec: r }); }
+    if (from !== null) vo.order.forEach(function (v) { var a = after[v]; if (typeof a === 'number' && a > from && a <= first && !seenBefore(v)) add(v, false); });
+    vo.order.forEach(function (v) { // 正答率の低い範囲の1本:今日もう出したもの・前の日に「あとで」にしたもの
+      var e = vid[v], l = later[v]; if (picked[v] || rec) return;
+      if ((e && e.seen === today && e.r) || (l && l.d && l.r && !(e && e.seen))) rec = v;
     });
-    var from = vid.from ? vid.from.n : null;
-    if (from !== null) vo.order.forEach(function (v) {
-      var a = after[v], e = vid[v];
-      if (picked[v] || typeof a !== 'number' || a <= from || a > Math.max(maxNo, lessonDone) || (e && e.seen)) return;
-      picked[v] = 1; list.push({ v: v, rec: false, where: a <= lessonDone ? 'head' : a, pri: a > first ? 1 : 3 }); // 今日の範囲の動画を先に、たまっている分は残った枠で
+    if (!rec) L.weakSections(vid, today).some(function (id) {
+      var sec = (ctx.nen || []).filter(function (s) { return s.id === id; })[0];
+      return ((sec && sec.v) || []).some(function (v) { if (picked[v] || !(after[v] <= first) || (vid[v] || {}).seen) return false; rec = v; return true; });
     });
-    if (!recUsed) {
-      var weak = L.weakSections(vid, today), i, j;
-      for (i = 0; i < weak.length && !recUsed; i++) {
-        var sec = (ctx.nen || []).filter(function (s) { return s.id === weak[i]; })[0], vs = (sec && sec.v) || [];
-        for (j = 0; j < vs.length; j++) {
-          var v = vs[j], e = vid[v];
-          if (picked[v] || !(after[v] <= lessonDone) || (e && e.seen)) continue; // 見たものは流れに出さない(12/28 本人の希望)。「もう一度見るとよい」は動画の画面に出す
-          list.push({ v: v, rec: true, where: 'head', pri: 2 }); recUsed = true; break;
-        }
-      }
-    }
-    list.map(function (x, i) { return [x, i]; }).sort(function (a, b) { return (a[0].pri - b[0].pri) || (a[1] - b[1]); })
-      .slice(0, Math.max(0, VID_MAX - used)).forEach(function (p) {
-        var x = p[0], t = { key: 'rvid:' + x.v, type: 'rvideo', v: x.v, rec: x.rec, len: (ctx.vlen || {})[x.v] || 0 };
-        if (x.where === 'head') res.head.push(t); else if (x.where === 'tail') res.tail.push(t);
-        else (res.after[x.where] || (res.after[x.where] = [])).push(t);
-      });
+    if (rec) add(rec, true);
+    list = list.slice(0, VID_MAX);
+    list.forEach(function (x, i) {
+      var l = later[x.v], late = l && l.d === today; if ((vid[x.v] || {}).seen) return;
+      if (late && l.n >= 2) return; // 2回目の「あとで」は翌日まで出さない
+      var t = { key: 'rvid:' + x.v, type: 'rvideo', v: x.v, rec: x.rec, len: (ctx.vlen || {})[x.v] || 0, i: i, m: list.length }, at = first + Math.ceil((i + 1) * (maxNo - first) / (list.length + 1));
+      if (late) res.tail.push(t); else if (at <= lessonDone) res.head.push(t); else (res.after[at] || (res.after[at] = [])).push(t);
+    });
     return res;
+  };
+  // 授業の無い日(2周目以降):今日の問題の数を等しく分けた所に、動画をはさむ。doneQ=今日もう解いた数
+  L.spreadVideos = function (tasks, vs, doneQ) {
+    var all = doneQ, n = doneQ, q = vs.slice(), out = [];
+    function big(t) { return t.type === 'rgroup' || t.type === 'xgroup' || t.type === 'hist'; }
+    tasks.forEach(function (t) { if (big(t)) all += t.n; });
+    function put() { while (q.length && n >= (q[0].i + 1) * all / (q[0].m + 1)) out.push(q.shift()); }
+    put(); tasks.forEach(function (t) { out.push(t); if (big(t)) { n += t.n; put(); } });
+    return out.concat(q);
   };
   /* ---------- 12/24 正誤・史料カード・50字の「なぜ」・テーマの並べ替え ----------
      記録は progress.flow.q に、世紀の2択と同じカードの形で入れる(id の頭が tf・sh・nz・ts)。前の版は、知らない id を読み飛ばす。
@@ -3244,7 +3241,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     vd.addEventListener('timeupdate', function () { var dt = vd.currentTime - lastT; if (dt > 0 && dt < 3 * rate) watched += dt; lastT = vd.currentTime; if (Math.abs(vd.currentTime - last) >= 5) { last = vd.currentTime; keep(); } });
     vd.addEventListener('ended', function () { done = true; vposSave(v, 0); seenB.className = 'btn'; msg.textContent = '最後まで見ました。「見た」を押すと記録します。';
       if (!marked && L.videoEnough(watched, vd.duration)) { // 最後まで見た時は、押さなくても記録する
-        marked = true; onSeen(); var p2 = videoPlan(), n2 = p2.now.concat(p2.old)[0]; nextV = n2 ? n2.v : null;
+        marked = true; onSeen(); var p2 = videoPlan(), n2 = vqueue(p2)[0]; nextV = n2 ? n2.v : null;
         msg.textContent = '最後まで見たので、「見た」に記録しました。学習の流れにはもう出ません。'; seenB.textContent = nextV ? '次の動画へ(約' + n2.len + '分)' : 'おわる';
       }
  if (document.fullscreenElement) document.exitFullscreen(); seenB.focus(); });
@@ -3289,7 +3286,7 @@ button.small.vplay{margin:4px 8px 4px 0}
       case 'naze': return { k: t.regrade ? '採点待ち' : '短い文で書く', big: t.regrade ? '「なぜ」の採点' : '「なぜ」を書く 1題', btn: t.regrade ? '採点する' : 'はじめる' };
       case 'century': { var cc = centuryById(t.id) || {}; return { k: t.round ? '区切りの世紀(並べ替えだけ)' : '世紀の流れ', big: (cc.label || t.id) + (cc.era ? ' ' + cc.era : ''), btn: 'はじめる' }; }
       case 'flowreview': return { k: '期限の来た2択と並べ替え', big: '流れの復習 ' + t.n + '問', btn: 'はじめる' };
-      case 'rvideo': var vl = vLabel(t.v); return { k: t.rec ? 'もう一度見るとよい' : '復習動画を見る', big: vl.big, sub: vl.sub, btn: '見た' };
+      case 'rvideo': var vl = vLabel(t.v); return { k: t.rec ? '正答率が低い範囲の復習動画' : '前の日までの復習動画', big: vl.big, sub: vl.sub, btn: '見た' };
     }
     return { k: '', big: '', btn: '' };
   }
@@ -3352,7 +3349,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     } else if (!next) {
       c.appendChild(h('p', { class: 'kicker', text: '今日' })); c.appendChild(h('p', { class: 'big', text: '今日はおしまい' }));
       L.endLines(makeCtx(), ph).forEach(function (t) { c.appendChild(h('p', { text: t })); });
-      root.appendChild(c);
+      root.appendChild(c); root.appendChild(videoLink(videoPlan().night.length > 0));
       var tw = L.todayWrong(allCards(), info, today(), 20, st.ag);
       if (tw.length) root.appendChild(btn('今日の×だけ もう一度(' + tw.length + '問・約' + Math.max(1, Math.round(tw.length * L.SEC_PER_Q / 60)) + '分)', function () { startSession({ key: 'again', kind: 'again', owner: 'today', items: tw }).catch(function () { main.appendChild(h('p', { class: 'warn', text: '問題を読み込めませんでした。もう一度押してください。' })); }); }, 'sec'));
     } else {
@@ -3370,8 +3367,8 @@ button.small.vplay{margin:4px 8px 4px 0}
     if (!off && L.lateR1(today(), ph)) root.appendChild(h('p', { class: 'warn', text: '1周目が、あと' + (lessonsList().length - progress.lessonDone) + '本 残っています。復習は、★3の×を先に出します。' }));
     if (study && st.rBehind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.rFinish || '?') + ' に終わります(1日' + L.dayQMax(ph.round) + '問が上限)。' + (ph.round === '2' ? '近代・現代から先に出します。' : '') }));
     if (!study && st.behind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.finish || '?') + ' に一巡です(1日' + (st.per ? L.fmtDur(L.DAY_SEC_MAX) : '16本') + 'が上限)。' }));
-    if (!study && st.per) root.appendChild(h('p', { class: 'note', text: '1日の量は、所要時間が同じになるように決めています。きょうは ' + st.target + '本・全部で約' + L.fmtDur(st.secs) + '(休憩も入れて)。' }));
-    if (!off) root.appendChild(videoLink());
+    if (!study && st.per) root.appendChild(h('p', { class: 'note', text: '1日の量は、所要時間が同じになるように決めています。きょうは ' + st.target + '本・全部で約' + L.fmtDur(st.secs) + '(休憩と、夜の復習動画も入れて)。' }));
+    if (!off && next) root.appendChild(videoLink());
     if (plan.note) root.appendChild(h('p', { class: 'note', text: plan.note }));
     return root;
   }
@@ -4421,10 +4418,13 @@ button.small.vplay{margin:4px 8px 4px 0}
     return root;
   }
   /* ---------- 動画(12/28):見る復習動画だけを、すぐ再生できる形で ---------- */
-  function videoLink() {
-    var p = videoPlan(), n = p.now.length;
-    return btn(n ? '見る復習動画 ' + n + '本(約' + p.min + '分)' : '復習動画(今の範囲は全部見ました)', function () { goTab('video'); }, 'sec');
+  function videoLink(main) {
+    var p = videoPlan(), n = p.night.length;
+    return btn(n ? '今夜見る復習動画 ' + n + '本(約' + p.nightMin + '分)' : p.left.length ? '復習動画(前の日までの残り ' + p.left.length + '本)' : '復習動画(今の範囲は全部見ました)', function () { goTab('video'); }, main ? '' : 'sec');
   }
+  // 「次に見る」の順。今日の課題が残っている間は前の日までの残りから、終わったら今夜の分から
+  function vqueue(p) { return (todayDone() ? p.night.concat(p.left) : p.left.concat(p.night)).concat(p.old); }
+  function todayDone() { return !L.buildQueue(makeCtx()).next; }
   function videoRow(x, o) {
     var pos = vposAll()[x.v], vid = (progress.vid || {})[x.v] || {}, pl = L.pageLabel(INDEX.vpages && INDEX.vpages[x.v]);
     var note = [x.len ? '約' + x.len + '分' : '', o.wait ? '授業' + x.after + 'の後' : '', o.seen ? '見た日 ' + String(vid.seen).slice(5).replace('-', '/') : '', !o.seen && pos ? '続き ' + L.fmtSec(pos) + 'から' : '', canPlay() ? '' : (INDEX.vfile || {})[x.v] || '', o.page ? pl : ''].filter(Boolean).join('・');
@@ -4432,7 +4432,7 @@ button.small.vplay{margin:4px 8px 4px 0}
       o.wait ? null : playBtn(x.v), o.wait ? null : o.seen ? small('まだに戻す', function () { setSeen(x.v, false); }) : small('見た', function () { setSeen(x.v, true); }));
   }
   function videoTab() {
-    var root = h('div'), p = videoPlan(), first = p.now[0] || p.old[0], total = ((INDEX.vorder || {}).order || []).length, vl;
+    var root = h('div'), p = videoPlan(), first = vqueue(p)[0], total = ((INDEX.vorder || {}).order || []).length, vl;
     root.appendChild(h('h1', { text: '復習動画' }));
     if (first) {
       vl = vLabel(first.v); var pos = vposAll()[first.v];
@@ -4440,13 +4440,14 @@ button.small.vplay{margin:4px 8px 4px 0}
       if (canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(first.v, function () { markSeen(first.v); }); }));
       root.appendChild(btn('見た', function () { setSeen(first.v, true); }, canPlay() ? 'sec' : ''));
     } else root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: '見られる動画は全部見ました' })));
-    root.appendChild(h('p', { class: 'note', text: '見た動画は、学習の流れ(きょう)に出なくなります。最後まで見ると、自動で「見た」になります。' }));
+    root.appendChild(h('p', { class: 'note', text: '今日の授業の動画は、夜にここで見ます。見なかった分だけ、次の日の「きょう」に、授業の間へ分けて出ます。最後まで見ると、自動で「見た」になります。' }));
     function list(title, a, o, note) {
       if (!a.length) return; root.appendChild(h('h2', { text: title })); if (note) root.appendChild(h('p', { class: 'note', text: note }));
       a.forEach(function (x) { root.appendChild(videoRow(x, o)); });
     }
     function mins(a) { return a.length + '本・約' + a.reduce(function (s, x) { return s + x.len; }, 0) + '分'; }
-    list('見るもの(' + mins(p.now) + ')', p.now, {});
+    list('今夜見る(' + mins(p.night) + ')', p.night, {});
+    list('前の日までの残り(' + mins(p.left) + ')', p.left, {}, '今日の「きょう」にも、授業の間に出ます。');
     list('もう一度見るとよい', p.again, { seen: true }, '見たあとの一問一答で、正答率が低い範囲です。見なくても先へ進めます。');
     list('前の範囲(' + mins(p.old) + ')', p.old, {}, '時間がある時に見てください。正答率が低い範囲のものだけ、学習の流れにも出ます。');
     list('この後の授業で見られるもの', p.next.slice(0, 5), { wait: true });
@@ -4458,7 +4459,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     return root;
   }
   var vseenOpen = false;
-  function setSeen(v, on) { // 一覧の「まだ」「見た」(流れの1日2本には数えない)
+  function setSeen(v, on) { // 一覧の「まだ」「見た」
     ensureVid();
     if (on === !!((progress.vid || {})[v] || {}).seen) return;
     progress.vid = on ? L.vidSeen(progress.vid, v, today(), Date.now()) : L.vidUnseen(progress.vid, v, Date.now());
