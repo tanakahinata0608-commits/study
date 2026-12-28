@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"cba7f4879e4b"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"26f81097b7d9"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -648,6 +648,7 @@ button.small.srt{flex:1 1 100%;text-align:left;line-height:1.5}
 .vrates{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
 .vrates button.small{padding:6px 10px}
 button.small.vplay{margin:4px 8px 4px 0}
+@media(max-width:480px){nav button{font-size:14px;padding:0 1px;white-space:nowrap}}
 
 </style>
 </head>
@@ -668,8 +669,8 @@ button.small.vplay{margin:4px 8px 4px 0}
   var BASE_LESSON = 4;
   var DEFAULT_PLAN = { perDay: 12, speed: 1.25, roundEnd: '', stage: 'kyotsu', offDays: [], round: 1, stars: [3], note: '' };
   var FLOW_NEW_MAX = 2, FLOW_REVIEW_MAX = 10, FLOW_SEC_PER_CENTURY = 180, FLOW_SEC_PER_Q = 15, FLOW_SEC_PAIR = 45, FLOW_SEC_SORT = 40, FLOW_SORT_MAX = 5;
-  var SEC_PER_Q = 12, REVIEW_MAX = 70, REVIEW_MAX2 = 100, DAY_MAX = 16, INTERVALS = [1, 3, 7];
-  L.BASE_LESSON = BASE_LESSON; L.REVIEW_MAX = REVIEW_MAX; L.REVIEW_MAX2 = REVIEW_MAX2; L.DAY_MAX = DAY_MAX; L.SEC_PER_Q = SEC_PER_Q;
+  var SEC_PER_Q = 12, REVIEW_MAX = 70, REVIEW_MAX2 = 100, DAY_MAX = 16, MISS_RATE = 0.3, HAK_SEC = 300, ROUND_HAK_SEC = 900, BREAK_SEC = 450, DAY_SEC_MAX = 6 * 3600, INTERVALS = [1, 3, 7];
+  L.DAY_SEC_MAX = DAY_SEC_MAX; L.BASE_LESSON = BASE_LESSON; L.REVIEW_MAX = REVIEW_MAX; L.REVIEW_MAX2 = REVIEW_MAX2; L.DAY_MAX = DAY_MAX; L.SEC_PER_Q = SEC_PER_Q;
 
   /* ---------- 日付 ---------- */
   function p2(n) { return n < 10 ? '0' + n : '' + n; }
@@ -707,6 +708,48 @@ button.small.vplay{margin:4px 8px 4px 0}
     var behind = want > DAY_MAX;
     var finish = L.projectFinish(remaining, target, o.today, plan.offDays);
     return { target: Math.min(target, remaining), remaining: remaining, behind: behind, finish: finish };
+  };
+  /* 12/28 1周目の1日の量を、本数ではなく所要時間でそろえる(本人の指示)。
+     授業ごとに 動画+一問一答+その後の白紙・世紀・章テスト・復習動画 の時間を出し、
+     roundEnd までに終わる「1日の時間」の一番小さい値を探して、今日はその時間に入る本数にする。
+     返り値は dailyTarget と同じ形+secs(今日の見込み)・per(1日の目安)。ctx は makeCtx と同じもの(dueAll=期限の来た復習の数) */
+  L.timeTarget = function (ctx0) {
+    var ctx = L.inOrder(ctx0), plan = L.normPlan(ctx.plan), pg = ctx.progress, ls = ctx.lessons, total = ls.length, done = pg.lessonDone || 0, seen = (pg.step || {}).videoSeen || {}, remaining = Math.max(0, total - done);
+    if (!remaining) return { target: 0, remaining: 0, behind: false, finish: null, secs: 0, per: 0 };
+    var vid = pg.vid || {}, from = vid.from ? vid.from.n : 0, fd = (pg.flow || {}).done || {}, cost = {}, vids = {}, head = 0, headV = [], lasts = {}, k, lv = ctx.vlen || {};
+    function add(p, s) { if (p <= done) head += s; else cost[p] = (cost[p] || 0) + s; }
+    ls.forEach(function (l) { lasts[l.ch] = l.p; if (l.p > done) add(l.p, (seen[l.no] ? 0 : L.lessonSeconds(l.sec, plan.speed)) + L.filterByStars(l.ids || [], ctx.info || {}, plan.stars).length * SEC_PER_Q * (1 + MISS_RATE)); });
+    (ctx.topics || []).forEach(function (t) { if (t.after > BASE_LESSON && !L.isOptTopic(t.id) && L.hakushiNeeded(pg, t)) add(t.after, HAK_SEC); });
+    (ctx.centuries || []).forEach(function (c) { if (!fd[c.id]) add(c.after, FLOW_SEC_PER_CENTURY); });
+    for (k in lasts) if (lasts[k] > BASE_LESSON && !(pg.chTest || {})[k]) add(lasts[k], 20 * SEC_PER_Q);
+    ((ctx.vorder || {}).order || []).forEach(function (v) {
+      var a = ctx.vorder.after[v]; if (typeof a !== 'number' || a <= from || (vid[v] || {}).seen) return;
+      if (a <= done) headV.push((lv[v] || 0) * 60); else (vids[a] || (vids[a] = [])).push((lv[v] || 0) * 60);
+    });
+    var days = [], d; // roundEnd までの勉強する日。過ぎていれば今日だけ
+    if (plan.roundEnd) for (d = ctx.today; L.diffDays(d, plan.roundEnd) >= 0; d = L.addDays(d, 1)) if (plan.offDays.indexOf(d) < 0) days.push(d);
+    if (!days.length) days = [ctx.today];
+    function run(T) { // 1日 T 秒までで進めた時の、日ごとの本数と時間
+      var p = done + 1, q = headV.slice(), out = [], i, d = days[0], g = 0;
+      for (i = 0; p <= total && g++ < 400; i++) {
+        d = i < days.length ? days[i] : L.addDays(d, 1);
+        if (i >= days.length && plan.offDays.indexOf(d) >= 0) { i--; continue; }
+        var t = (i ? L.reviewCap(d) : Math.min(L.reviewCap(d), ctx.dueAll == null ? L.reviewCap(d) : ctx.dueAll)) * SEC_PER_Q * (1 + MISS_RATE) + (i ? 0 : head), n = 0, vn = 0, c;
+        while (vn < VID_MAX && q.length) { t += q.shift(); vn++; }
+        for (; p <= total; p++) {
+          c = (cost[p] || 0) + (n && n % 4 === 0 ? BREAK_SEC : 0);
+          (vids[p] || []).forEach(function (s, j) { if (vn + j < VID_MAX) c += s; });
+          if (n && t + c > T) break;
+          t += c; n++; (vids[p] || []).forEach(function (s) { if (vn < VID_MAX) vn++; else q.push(s); });
+        }
+        out.push({ d: d, n: n, t: t });
+      }
+      return out;
+    }
+    var lo = 0, hi = 86400, mid, r;
+    while (hi - lo > 60) { mid = (lo + hi) / 2; if (run(mid).length <= days.length) hi = mid; else lo = mid; }
+    var behind = hi > DAY_SEC_MAX; r = run(behind ? DAY_SEC_MAX : hi);
+    return { target: r[0].n, remaining: remaining, behind: behind, finish: r[r.length - 1].d, secs: Math.round(r[0].t), per: Math.round(behind ? DAY_SEC_MAX : hi), days: r };
   };
   L.projectFinish = function (remaining, perDay, today, off) {
     var d = today, o = off || [], left = remaining, g = 0;
@@ -891,7 +934,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     var plan = L.normPlan(ctx.plan), pg = ctx.progress, step = pg.step || {}, done = step.done || {}, seen = step.videoSeen || {};
     var lessons = ctx.lessons, total = lessons.length, tasks = [], queued = {};
     var lessonDone = pg.lessonDone || 0, startLesson = step.startLesson == null ? lessonDone : step.startLesson;
-    var target = step.target == null ? L.dailyTarget({ plan: plan, total: total, lessonDone: lessonDone, today: ctx.today }).target : step.target;
+    var target = step.target == null ? (plan.roundEnd ? L.timeTarget(ctx) : L.dailyTarget({ plan: plan, total: total, lessonDone: lessonDone, today: ctx.today })).target : step.target;
     var todayCount = lessonDone - startLesson, remain = Math.max(0, target - todayCount);
     var lasts = {}; lessons.forEach(function (l) { lasts[l.ch] = l.p; }); // 章ごとの、最後に見る授業の順番
     headTasks(ctx, tasks, queued, done); extraTasks(ctx, tasks, exOf(ctx, null, 'round'));
@@ -1152,6 +1195,20 @@ button.small.vplay{margin:4px 8px 4px 0}
     });
   };
   /* 1日の量。mode 'round'=周の続き / 'x'=×だけ */
+  // 2周目・早稲田期の問題数も、白紙(全文)・世紀の時間と合わせて毎日そろえる。残りの時間÷残りの日数に入る、一番多い問題数を探す
+  function timeRound(ctx, ph, key, need, max, days) {
+    if (!ctx.topics || !ctx.centuries || days < 2) return Math.min(need, max);
+    var pg = ctx.progress, one = SEC_PER_Q * (1 + MISS_RATE);
+    var W = L.roundRemaining(ctx, key) * one + L.roundTopics(ctx, key, Infinity).length * ROUND_HAK_SEC + L.roundCenturies(ctx.centuries, key, Infinity, pg.flow).length * FLOW_SEC_PER_CENTURY / 2, B = W / days;
+    function secs(n) {
+      var c = {}, p = {}, s = {}, k; for (k in ctx) c[k] = ctx[k]; for (k in pg) p[k] = pg[k]; for (k in pg.step || {}) s[k] = pg.step[k];
+      s.rTag = L.dayTag(ph); s.rMode = 'round'; s.rTarget = n; s.rDone = 0; s.xDone = []; s.ex = { tf: 0, shr: 0, rev: 0, cutO: 0, cutR: 0, cutX: 0 }; p.step = s; c.progress = p; c.dueItems = [];
+      return buildRounds(c, ph).tasks.reduce(function (a, t) { return a + (t.type === 'rgroup' || t.type === 'hist' ? t.n * one : t.type === 'hakushi' && t.round ? ROUND_HAK_SEC : t.type === 'century' && t.round ? FLOW_SEC_PER_CENTURY / 2 : 0); }, 0);
+    }
+    var lo = Math.min(max, Math.ceil(need / 2)), hi = Math.min(max, need * 2), mid; // 白紙が重なる日も、問題は半分より減らさない
+    while (lo < hi) { mid = Math.ceil((lo + hi) / 2); if (secs(mid) <= B) lo = mid; else hi = mid - 1; }
+    return lo;
+  }
   L.dayTarget = function (ctx) {
     var plan = L.normPlan(ctx.plan), ph = ctx.phase || L.phase(ctx.today, ctx.progress, ctx.lessons.length, plan, L.r1Left(ctx).length), key = ph.round, off = plan.offDays, max = L.dayQMax(key);
     if (!key) return { mode: 'x', target: L.isEve(ctx.today) ? EVE_Q_MAX : DAY_Q_MAX, behind: false, finish: null };
@@ -1162,8 +1219,9 @@ button.small.vplay{margin:4px 8px 4px 0}
       if (late > 0) return { mode: 'round', target: Math.min(late, DAY_Q_MAX), behind: late > DAY_Q_MAX, finish: late > DAY_Q_MAX ? L.projectFinish(remaining, DAY_Q_MAX, ctx.today, off.concat(D.SPARE.filter(function (x) { return x < ctx.today; }), D.KYOTSU)) : null };
       return { mode: 'x', target: DAY_Q_MAX, behind: false, finish: null };
     }
-    var days = Math.max(1, L.roundDays(ctx.today, key, off)), need = Math.ceil(remaining / days), behind = need > max;
-    return { mode: 'round', target: Math.min(need, max), behind: behind, finish: behind ? L.projectFinish(remaining, max, ctx.today, off.concat(D.SPARE, D.KYOTSU)) : null };
+    var days = Math.max(1, L.roundDays(ctx.today, key, off)), need = Math.ceil(remaining / days), behind = need > max, st = ctx.progress.step || {}, left = Infinity;
+    if (key === '2' && st.date === ctx.today && st.per && (ctx.progress.lessonDone || 0) > (st.startLesson == null ? Infinity : st.startLesson)) left = Math.floor(Math.max(0, st.per - (st.secs || 0)) / (SEC_PER_Q * (1 + MISS_RATE)) + 1e-6); // 1周目が終わった日は、1日の目安の残りの分だけ
+    return { mode: 'round', target: Math.min(left, timeRound(ctx, ph, key, need, max, days)), behind: behind, finish: behind ? L.projectFinish(remaining, max, ctx.today, off.concat(D.SPARE, D.KYOTSU)) : null };
   };
   /* ×だけ:ng>0 でまだ外れていない空欄を、×の多い順に。今日もう答えたもの(復習など)は出さない */
   L.xGroups = function (ctx, budget) {
@@ -1243,7 +1301,7 @@ button.small.vplay{margin:4px 8px 4px 0}
         g.items.forEach(function (x) { inQ[x.id] = 1; });
         tasks.push({ key: 'rg:' + key + ':' + g.no + ':' + g.items[0].id, type: 'rgroup', rk: key, no: g.no, items: g.items, n: g.n, isLast: g.isLast, ahead: g.ahead }); sum += g.n;
       });
-      if (rg.exhausted) addTopics(Infinity);
+      if (rg.exhausted && (budget > 0 || !dt.target || L.roundRemaining(ctx, key) === 0)) addTopics(Infinity);
       else if (prev && prev.isLast) addTopics(prev.no, prev.ahead ? early : 0);
       if (key === '2') tasks = withBreaks(tasks, step.rDone || 0, done);
     } else {
@@ -2201,6 +2259,23 @@ button.small.vplay{margin:4px 8px 4px 0}
     return Object.keys(sum).filter(function (k) { return sum[k][0] >= VID_WEAK_N && sum[k][1] / sum[k][0] < VID_WEAK_RATE; })
       .sort(function (a, b) { return (sum[a][1] / sum[a][0] - sum[b][1] / sum[b][0]) || (a < b ? -1 : 1); });
   };
+  /* 動画の画面に出すもの(12/28)。now=今の範囲でまだ見ていない / old=流れに入れる前に通り過ぎて、まだ見ていない /
+     again=見たけれど、最近その範囲の正答率が低い / next=この後の授業で見られるようになるもの(近い順) / seen=見たもの */
+  L.videoPlan = function (ctx0) {
+    var ctx = L.inOrder(ctx0), pg = ctx.progress || {}, vid = pg.vid || {}, vo = ctx.vorder || {}, done = pg.lessonDone || 0, from = vid.from ? vid.from.n : 0, r = { now: [], old: [], again: [], next: [], seen: [], min: 0 };
+    (vo.order || []).forEach(function (v) {
+      var a = vo.after[v], x = { v: v, after: ctx0.vorder.after[v], p: a, len: (ctx.vlen || {})[v] || 0 }; if (typeof a !== 'number') return;
+      if ((vid[v] || {}).seen) { x.at = vid[v].seen; r.seen.push(x); } else if (a > done) r.next.push(x); else if (a > from) r.now.push(x); else r.old.push(x);
+    });
+    L.weakSections(vid, ctx.today).forEach(function (sid) {
+      (ctx.nen || []).forEach(function (s) { if (s.id === sid) (s.v || []).forEach(function (v) { r.seen.forEach(function (x) { if (x.v === v && x.at !== ctx.today && r.again.indexOf(x) < 0) r.again.push(x); }); }); });
+    });
+    r.next = r.next.map(function (x, i) { return [x, i]; }).sort(function (a, b) { return (a[0].p - b[0].p) || (a[1] - b[1]); }).map(function (x) { return x[0]; });
+    r.min = r.now.reduce(function (s, x) { return s + x.len; }, 0);
+    return r;
+  };
+  // 最後まで来た時に「見た」にしてよいか。飛ばしただけの時は記録しない
+  L.videoEnough = function (watched, dur) { return dur > 0 && watched >= dur * 0.7; };
   // 今日の流れに出す復習動画。返り値 {head:[最初に], after:{授業番号:[その問題の後]}, tail:[最後に]}
   // lessonDone=終えた授業、maxNo=今日進む最後の授業
   L.videoTasks = function (ctx, lessonDone, maxNo) {
@@ -2230,7 +2305,7 @@ button.small.vplay{margin:4px 8px 4px 0}
         var sec = (ctx.nen || []).filter(function (s) { return s.id === weak[i]; })[0], vs = (sec && sec.v) || [];
         for (j = 0; j < vs.length; j++) {
           var v = vs[j], e = vid[v];
-          if (picked[v] || !(after[v] <= lessonDone) || (e && e.seen === today)) continue;
+          if (picked[v] || !(after[v] <= lessonDone) || (e && e.seen)) continue; // 見たものは流れに出さない(12/28 本人の希望)。「もう一度見るとよい」は動画の画面に出す
           list.push({ v: v, rec: true, where: 'head', pri: 2 }); recUsed = true; break;
         }
       }
@@ -2441,10 +2516,10 @@ button.small.vplay{margin:4px 8px 4px 0}
   }
   // 見込み時間に足す分:白紙・休憩・解き直し(言えなかった問題をもう一度)。rate=言えなかった割合
   L.estimateMore = function (q, rate) {
-    var s = 0; rate = rate == null ? 0.3 : rate;
+    var s = 0; rate = rate == null ? MISS_RATE : rate;
     q.tasks.forEach(function (t) {
-      if (t.type === 'hakushi') s += t.round ? 900 : 300;
-      else if (t.type === 'break') s += 450;
+      if (t.type === 'hakushi') s += t.round ? ROUND_HAK_SEC : HAK_SEC;
+      else if (t.type === 'break') s += BREAK_SEC;
       else if (['quiz', 'review', 'rgroup', 'xgroup', 'hist', 'once'].indexOf(t.type) >= 0) s += (t.type === 'quiz' ? t.ids.length : t.n) * SEC_PER_Q * rate;
     });
     return Math.round(s);
@@ -2703,9 +2778,10 @@ button.small.vplay{margin:4px 8px 4px 0}
   function ensureDay() {
     var t = today(), st = progress.step || {};
     if (st.date === t) return;
-    var tg = L.dailyTarget({ plan: plan, total: lessonsList().length, lessonDone: progress.lessonDone, today: t });
+    var tg = plan.roundEnd ? L.timeTarget({ today: t, plan: plan, progress: progress, lessons: lessonsList(), info: info, topics: INDEX.topics, centuries: INDEX.centuries || [], vorder: INDEX.vorder, vlen: INDEX.vlen || {}, dueAll: dueTotal() }) // 所要時間でそろえる
+      : L.dailyTarget({ plan: plan, total: lessonsList().length, lessonDone: progress.lessonDone, today: t });
     var dm = L.doneMap(progress, lessonsList()), seen = {}; Object.keys(st.videoSeen || {}).forEach(function (n) { if (!dm[n]) seen[n] = 1; });
-    progress.step = { date: t, target: tg.target, startLesson: progress.lessonDone, done: {}, videoSeen: seen, session: null, test: st.test || null, q: 0, ok: 0, minutes: 0, behind: tg.behind, finish: tg.finish, force: false };
+    progress.step = { date: t, target: tg.target, startLesson: progress.lessonDone, done: {}, videoSeen: seen, session: null, test: st.test || null, q: 0, ok: 0, minutes: 0, behind: tg.behind, finish: tg.finish, force: false, secs: tg.secs || 0, per: tg.per || 0 };
   }
   function allCards() { var m = {}, t, k; for (t in cardDocs) for (k in cardDocs[t]) if (k !== '_t') m[k] = cardDocs[t][k]; return m; }
   function getCard(key) { var d = cardDocs[L.unitOf(L.splitKey(key).id)]; return d ? d[key] : null; }
@@ -3123,16 +3199,19 @@ button.small.vplay{margin:4px 8px 4px 0}
   function canPlay() { return !XSV || typeof window.JP_VIDEO_SRC === 'function'; }
   var vGate = L.videoGate(function (v) { return typeof window.JP_VIDEO_SRC === 'function' ? window.JP_VIDEO_SRC(v) : Promise.resolve(L.videoSrc(v, INDEX.vurl)); });
   function vLabel(v) { var l = L.videoLabel(v, (INDEX.vtitle || {})[v], (INDEX.vlen || {})[v], (INDEX.vfile || {})[v], canPlay()); if (!canPlay()) l.sub += '(置き場所:' + L.VIDEO_PLACE + ')'; else if (XSV) l.sub += '。' + L.VIDEO_SIZE; return l; }
-  function playBtn(v) { return canPlay() ? h('button', { class: 'small vplay', type: 'button', 'aria-label': '復習動画 ' + v + ' を再生', text: '再生', onclick: function () { openPlayer(v, function () { progress.vid = L.vidSeen(progress.vid, v, today(), Date.now()); saveProgress(); updateDaily(); render(); }); } }) : null; }
+  function playBtn(v) { return canPlay() ? h('button', { class: 'small vplay', type: 'button', 'aria-label': '復習動画 ' + v + ' を再生', text: '再生', onclick: function () { openPlayer(v, function () { markSeen(v); }); } }) : null; }
+  function markSeen(v) { ensureVid(); progress.vid = L.vidSeen(progress.vid, v, today(), Date.now()); saveProgress(); updateDaily(); render(); }
+  function videoPlan() { return L.videoPlan({ today: today(), progress: progress, lessons: lessonsList(), vorder: INDEX.vorder || { after: {}, order: [] }, vlen: INDEX.vlen || {}, nen: nenList() }); }
   function vposAll() { var o = null; try { o = JSON.parse(lsGet('jp:vpos') || '{}'); } catch (e) { o = null; } return o && typeof o === 'object' ? o : {}; }
   function vposSave(v, t) { var o = vposAll(); if (t > 0) o[v] = Math.floor(t); else delete o[v]; lsSet('jp:vpos', JSON.stringify(o)); }
   // 画面全体にかぶせる(下の画面が描き直されても、再生は止まらない)。onSeen=「見た」を押した時
-  function openPlayer(v, onSeen) {
+  function openPlayer(v, onSeen, auto) { // auto=「次の動画へ」で開いた時。読めたらすぐ再生する
     if (pv) closePlayer();
     var prevFocus = document.activeElement, rate = +lsGet('jp:vrate') || 1, lb = vLabel(v), last = 0, ok = false, done = false, tm = null, gone = false, fixTo = 0;
     if (L.VIDEO_RATES.indexOf(rate) < 0) rate = 1;
     var vd = h('video', { controls: '', playsinline: '', preload: 'metadata' });
-    var msg = h('p', { class: 'muted', role: 'status' }), seenB = btn('見た', function () { closePlayer(); onSeen(); }, 'sec');
+    var msg = h('p', { class: 'muted', role: 'status' }), marked = false, nextV = null, watched = vposAll()[v] || 0, lastT = 0;
+    var seenB = btn('見た', function () { var n = nextV, m = marked; closePlayer(); if (!m) onSeen(); else if (n) openPlayer(n, function () { markSeen(n); }, true); }, 'sec');
     var pl = btn('再生', toggle), rates = h('div', { class: 'vrates' });
     function toggle() { if (!ok) return; if (vd.paused) { var p = vd.play(); fixTo = Date.now() + 1500; if (p && p.catch) p.catch(playNg); } else vd.pause(); }
     function playNg(e) { // iPhone で断られた時などは、もう一度押してもらう
@@ -3155,14 +3234,20 @@ button.small.vplay{margin:4px 8px 4px 0}
     vd.addEventListener('loadedmetadata', function () {
       if (ok || gone) return; ok = true; clearTimeout(tm); msg.textContent = ''; pl.textContent = '再生'; pl.disabled = false; fixTo = Date.now() + 1500; vd.playbackRate = rate;
       var p = L.videoResume(vposAll()[v] || 0, vd.duration); if (p) { vd.currentTime = p; msg.textContent = '前の続き(' + L.fmtSec(p) + ')から始めます。'; }
+      lastT = vd.currentTime; if (auto) toggle();
     });
     vd.addEventListener('ratechange', function () { // 読み込みや再生の始めに戻された時は入れ直す。それ以外は、本人が動画の側で変えた
       if (vd.playbackRate === rate || !ok) return; if (Date.now() < fixTo) vd.playbackRate = rate; else setRate(vd.playbackRate);
     });
     vd.addEventListener('play', function () { msg.textContent = ''; pl.textContent = '止める'; if (done) { done = false; seenB.className = 'btn sec'; } });
     vd.addEventListener('pause', function () { pl.textContent = '再生'; keep(); });
-    vd.addEventListener('timeupdate', function () { if (Math.abs(vd.currentTime - last) >= 5) { last = vd.currentTime; keep(); } });
-    vd.addEventListener('ended', function () { done = true; vposSave(v, 0); seenB.className = 'btn'; msg.textContent = '最後まで見ました。「見た」を押すと記録します。'; if (document.fullscreenElement) document.exitFullscreen(); seenB.focus(); });
+    vd.addEventListener('timeupdate', function () { var dt = vd.currentTime - lastT; if (dt > 0 && dt < 3 * rate) watched += dt; lastT = vd.currentTime; if (Math.abs(vd.currentTime - last) >= 5) { last = vd.currentTime; keep(); } });
+    vd.addEventListener('ended', function () { done = true; vposSave(v, 0); seenB.className = 'btn'; msg.textContent = '最後まで見ました。「見た」を押すと記録します。';
+      if (!marked && L.videoEnough(watched, vd.duration)) { // 最後まで見た時は、押さなくても記録する
+        marked = true; onSeen(); var p2 = videoPlan(), n2 = p2.now.concat(p2.old)[0]; nextV = n2 ? n2.v : null;
+        msg.textContent = '最後まで見たので、「見た」に記録しました。学習の流れにはもう出ません。'; seenB.textContent = nextV ? '次の動画へ(約' + n2.len + '分)' : 'おわる';
+      }
+ if (document.fullscreenElement) document.exitFullscreen(); seenB.focus(); });
     vd.addEventListener('error', bad); pl.textContent = '読み込み中'; pl.disabled = true; msg.textContent = '動画を読み込んでいます…';
     tm = setTimeout(function () { if (!ok && !vd.error && !gone) msg.textContent = '読み込みに時間がかかっています。開けない時は、PCの「' + L.VIDEO_PLACE + '」の ' + ((INDEX.vfile || {})[v] || v) + ' を見てください。'; }, 10000);
     function onKey(e) { // 下の画面(一問一答など)のキーは、再生の間は効かない
@@ -3283,9 +3368,10 @@ button.small.vplay{margin:4px 8px 4px 0}
       h('div', {}, h('b', { text: L.fmtDur(est) }), h('span', { text: '見込み時間' })),
       h('div', {}, h('b', { text: String(dueN) }), h('span', { text: '今日の復習' + (dueMore > 0 ? '(ほかに' + dueMore + ')' : '') }))));
     if (!off && L.lateR1(today(), ph)) root.appendChild(h('p', { class: 'warn', text: '1周目が、あと' + (lessonsList().length - progress.lessonDone) + '本 残っています。復習は、★3の×を先に出します。' }));
-    var tg = L.dailyTarget({ plan: plan, total: lessonsList().length, lessonDone: st.startLesson == null ? progress.lessonDone : st.startLesson, today: today() });
     if (study && st.rBehind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.rFinish || '?') + ' に終わります(1日' + L.dayQMax(ph.round) + '問が上限)。' + (ph.round === '2' ? '近代・現代から先に出します。' : '') }));
-    if (!study && st.behind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.finish || '?') + ' に一巡です(1日16本が上限)。' }));
+    if (!study && st.behind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.finish || '?') + ' に一巡です(1日' + (st.per ? L.fmtDur(L.DAY_SEC_MAX) : '16本') + 'が上限)。' }));
+    if (!study && st.per) root.appendChild(h('p', { class: 'note', text: '1日の量は、所要時間が同じになるように決めています。きょうは ' + st.target + '本・全部で約' + L.fmtDur(st.secs) + '(休憩も入れて)。' }));
+    if (!off) root.appendChild(videoLink());
     if (plan.note) root.appendChild(h('p', { class: 'note', text: plan.note }));
     return root;
   }
@@ -4281,8 +4367,8 @@ button.small.vplay{margin:4px 8px 4px 0}
     root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: progress.lessonDone + ' / ' + total + ' 本' }),
       h('div', { class: 'progress' }, h('i', { style: 'width:' + Math.round(100 * progress.lessonDone / total) + '%' }))));
     ensureDay(); var st0 = progress.step, per = st0.target || Math.max(plan.perDay, 1); // きょうの本数で数える
-    var fin = L.projectFinish(total - (st0.startLesson == null ? progress.lessonDone : st0.startLesson), per, today(), plan.offDays);
-    root.appendChild(h('p', { text: '一巡が終わる見込み:' + (progress.lessonDone >= total ? '終わりました' : fin || '?') + '(きょうと同じ1日' + per + '本のとき)' }));
+    var fin = st0.per ? st0.finish : L.projectFinish(total - (st0.startLesson == null ? progress.lessonDone : st0.startLesson), per, today(), plan.offDays);
+    root.appendChild(h('p', { text: '一巡が終わる見込み:' + (progress.lessonDone >= total ? '終わりました' : fin || '?') + (st0.per ? '(1日約' + L.fmtDur(st0.per) + 'のとき)' : '(きょうと同じ1日' + per + '本のとき)') }));
     var ph = phaseNow(), rs = progress.rounds || {};
     root.appendChild(h('h2', { text: '今の周:' + ph.label }));
     if (ph.name === 'r1') root.appendChild(h('p', { text: '1周目 ' + progress.lessonDone + ' / ' + total }));
@@ -4317,18 +4403,6 @@ button.small.vplay{margin:4px 8px 4px 0}
     root.appendChild(h('p', { text: '×の残り(まだ外れていない空欄):' + ngLeft + '個' }));
     var xl = ls.filter(function (l) { return (progress.lessons[l.no] || {}).mark === '×'; });
     if (xl.length) root.appendChild(h('p', { class: 'note', text: '×の授業:' + xl.map(function (l) { return l.no; }).join('、') }));
-    var rv = L.revVideos(ordered().vorder, progress.lessonDone); // 題の after ではなく try\video_order.json の順と授業番号
-    if (rv.length) {
-      root.appendChild(h('h2', { text: canPlay() ? '復習動画' : 'PCで見られる復習動画' })); root.appendChild(h('p', { class: 'note', text: '範囲を見終えたもの(見る順)。' + (canPlay() ? '「再生」でここで見られます(スマホでも)。' + (XSV ? L.VIDEO_SIZE + '。' : '') + 'PCの' : '') + '置き場所:' + L.VIDEO_PLACE }));
-      var box4 = h('div');
-      rv.forEach(function (x) {
-        var seen = !!((progress.vid || {})[x.v] || {}).seen, pl = L.pageLabel(INDEX.vpages && INDEX.vpages[x.v]);
-        box4.appendChild(h('div', { class: 'vrow' },
-          h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: ['授業' + INDEX.vorder.after[x.v] + 'の後', pl].filter(Boolean).join('・') }), playBtn(x.v)),
-          small('まだ', function () { setSeen(x.v, false); }, !seen), small('見た', function () { setSeen(x.v, true); }, seen)));
-      });
-      root.appendChild(box4);
-    }
     root.appendChild(h('h2', { text: '白紙の点' }));
     var t3 = h('table', { class: 't' }), any = false;
     INDEX.topics.forEach(function (t) {
@@ -4346,6 +4420,44 @@ button.small.vplay{margin:4px 8px 4px 0}
     });
     return root;
   }
+  /* ---------- 動画(12/28):見る復習動画だけを、すぐ再生できる形で ---------- */
+  function videoLink() {
+    var p = videoPlan(), n = p.now.length;
+    return btn(n ? '見る復習動画 ' + n + '本(約' + p.min + '分)' : '復習動画(今の範囲は全部見ました)', function () { goTab('video'); }, 'sec');
+  }
+  function videoRow(x, o) {
+    var pos = vposAll()[x.v], vid = (progress.vid || {})[x.v] || {}, pl = L.pageLabel(INDEX.vpages && INDEX.vpages[x.v]);
+    var note = [x.len ? '約' + x.len + '分' : '', o.wait ? '授業' + x.after + 'の後' : '', o.seen ? '見た日 ' + String(vid.seen).slice(5).replace('-', '/') : '', !o.seen && pos ? '続き ' + L.fmtSec(pos) + 'から' : '', canPlay() ? '' : (INDEX.vfile || {})[x.v] || '', o.page ? pl : ''].filter(Boolean).join('・');
+    return h('div', { class: 'vrow' }, h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: note })),
+      o.wait ? null : playBtn(x.v), o.wait ? null : o.seen ? small('まだに戻す', function () { setSeen(x.v, false); }) : small('見た', function () { setSeen(x.v, true); }));
+  }
+  function videoTab() {
+    var root = h('div'), p = videoPlan(), first = p.now[0] || p.old[0], total = ((INDEX.vorder || {}).order || []).length, vl;
+    root.appendChild(h('h1', { text: '復習動画' }));
+    if (first) {
+      vl = vLabel(first.v); var pos = vposAll()[first.v];
+      root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '次に見る' }), h('p', { class: 'big', text: vl.big }), h('p', { class: 'note', text: (canPlay() ? '約' + first.len + '分' : vl.sub) + (pos ? '・前の続き ' + L.fmtSec(pos) + 'から' : '') })));
+      if (canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(first.v, function () { markSeen(first.v); }); }));
+      root.appendChild(btn('見た', function () { setSeen(first.v, true); }, canPlay() ? 'sec' : ''));
+    } else root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: '見られる動画は全部見ました' })));
+    root.appendChild(h('p', { class: 'note', text: '見た動画は、学習の流れ(きょう)に出なくなります。最後まで見ると、自動で「見た」になります。' }));
+    function list(title, a, o, note) {
+      if (!a.length) return; root.appendChild(h('h2', { text: title })); if (note) root.appendChild(h('p', { class: 'note', text: note }));
+      a.forEach(function (x) { root.appendChild(videoRow(x, o)); });
+    }
+    function mins(a) { return a.length + '本・約' + a.reduce(function (s, x) { return s + x.len; }, 0) + '分'; }
+    list('見るもの(' + mins(p.now) + ')', p.now, {});
+    list('もう一度見るとよい', p.again, { seen: true }, '見たあとの一問一答で、正答率が低い範囲です。見なくても先へ進めます。');
+    list('前の範囲(' + mins(p.old) + ')', p.old, {}, '時間がある時に見てください。正答率が低い範囲のものだけ、学習の流れにも出ます。');
+    list('この後の授業で見られるもの', p.next.slice(0, 5), { wait: true });
+    if (p.seen.length) {
+      root.appendChild(h('h2', { text: '見たもの(' + p.seen.length + ' / ' + total + '本)' })); root.appendChild(small(vseenOpen ? '閉じる' : '一覧をひらく', function () { vseenOpen = !vseenOpen; render(); }, vseenOpen));
+      if (vseenOpen) p.seen.forEach(function (x) { root.appendChild(videoRow(x, { seen: true, page: true })); });
+    }
+    root.appendChild(h('p', { class: 'note', text: 'PCの置き場所:' + L.VIDEO_PLACE + (canPlay() && XSV ? '。' + L.VIDEO_SIZE : '') }));
+    return root;
+  }
+  var vseenOpen = false;
   function setSeen(v, on) { // 一覧の「まだ」「見た」(流れの1日2本には数えない)
     ensureVid();
     if (on === !!((progress.vid || {})[v] || {}).seen) return;
@@ -4363,7 +4475,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   }
 
   /* ---------- 画面 ---------- */
-  var TABS = [['today', 'きょう'], ['quiz', '一問一答'], ['hakushi', '白紙'], ['flow', '年表'], ['stats', '進み具合']];
+  var TABS = [['today', 'きょう'], ['quiz', '一問一答'], ['hakushi', '白紙'], ['flow', '年表'], ['video', '動画'], ['stats', '進み具合']];
   function renderNav() {
     clear(nav);
     TABS.forEach(function (t) {
@@ -4385,7 +4497,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     renderNav(); clear(main);
     document.getElementById('app').classList.toggle('wide', tab === 'flow' && nv.screen === 'sec' && !fv);
     try {
-      var v = tab === 'today' ? todayView() : tab === 'quiz' ? quizTab() : tab === 'hakushi' ? hakushiTab() : tab === 'flow' ? flowTab() : statsTab();
+      var v = tab === 'today' ? todayView() : tab === 'quiz' ? quizTab() : tab === 'hakushi' ? hakushiTab() : tab === 'flow' ? flowTab() : tab === 'video' ? videoTab() : statsTab();
       main.appendChild(v);
       if (XSV) main.appendChild(h('p', { class: 'muted pad', text: '版 ' + (XSV.version || '') + ' ・ ' }, h('a', { href: '../', text: '入口へ' })));
     } catch (e) { main.appendChild(h('p', { class: 'warn', text: '画面を作れませんでした:' + e.message })); console.error(e); }
