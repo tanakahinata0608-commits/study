@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"0c78eb0f2518"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"cba7f4879e4b"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -800,6 +800,56 @@ button.small.vplay{margin:4px 8px 4px 0}
 
   /* ---------- 次にやること ---------- */
   // ctx: {today, plan, progress:{lessonDone,step,lessons,hakushi,chTest,revDone}, lessons:[{no,ch,sec,ids}], info:{id:{star}}, topics:[], dueItems:[]}
+  /* ---------- 12/28 1周目の順番(本人の指示:近代・現代 → 中世の残り → 近世) ----------
+     授業の番号(no)と記録(lessons[no])は変えない。lessonDone は「見終えた本数」。
+     並び=見終えた授業(終えた順)→ 動画だけ見て問題が残る授業 → まだの授業(ORDER_CH の章の順・番号順)。
+     2周目以降は番号順のまま(inOrder を使わない) */
+  var ORDER_CH = [1, 4, 5, 2, 3], OPT_TOPICS = { b3: 1, b4: 1, b5: 1, b6: 1, b7: 1, b8: 1 }; // OPT_TOPICS=任意の白紙(文化)。「きょう」には出さない
+  L.ORDER_CH = ORDER_CH; L.isOptTopic = function (id) { return !!OPT_TOPICS[id]; };
+  // 見終えた授業 {番号:1}。記録(doneAt)で見る。記録が本数に足りない時(古い記録)は、番号の小さい方から足す
+  L.doneMap = function (progress, lessons) {
+    var m = {}, n = 0, rec = (progress || {}).lessons || {}, up = (progress || {}).lessonDone || 0, ls = lessons || [], i;
+    ls.forEach(function (l) { if (l.no <= Math.min(BASE_LESSON, up) || (rec[l.no] || {}).doneAt) { m[l.no] = 1; n++; } });
+    for (i = 0; i < ls.length && n < up; i++) if (!m[ls[i].no]) { m[ls[i].no] = 1; n++; }
+    return m;
+  };
+  // 本数を、授業ごとの記録に合わせる(2台の記録を重ねた後など)。授業の記録が1つも無い時は変えない
+  L.fixDone = function (progress, lessons) {
+    var rec = progress.lessons || {}, n = 0, any = false;
+    (lessons || []).forEach(function (l) { var d = !!(rec[l.no] || {}).doneAt; if (d) any = true; if (d || l.no <= BASE_LESSON) n++; });
+    if (any) progress.lessonDone = n;
+    return progress;
+  };
+  // 番号ではなく「何番目に見るか」で数える形に直した ctx。lessons は見る順(p=何番目)、topics・centuries・vorder の after は「範囲の授業を全部見終える本数」
+  L.inOrder = function (ctx) {
+    if (ctx.pos) return ctx;
+    var pg = ctx.progress || {}, rec = pg.lessons || {}, seen = (pg.step || {}).videoSeen || {}, ls = ctx.lessons || [], dm = L.doneMap(pg, ls), pos = {}, chOf = {}, r = {}, k;
+    function rank(l) { var i = ORDER_CH.indexOf(+l.ch); return i < 0 ? 99 : i; }
+    function g(l) { return dm[l.no] ? 0 : seen[l.no] ? 1 : 2; }
+    var arr = ls.slice().sort(function (a, b) {
+      var x = g(a), y = g(b), p = rec[a.no] || {}, q = rec[b.no] || {}, da = p.doneAt || '', db = q.doneAt || '';
+      if (x !== y) return x - y;
+      if (x === 0) return (da < db ? -1 : da > db ? 1 : 0) || ((p.u || 0) - (q.u || 0)) || (a.no - b.no);
+      return (x === 2 ? rank(a) - rank(b) : 0) || (a.no - b.no);
+    }).map(function (l, i) { var c = {}, j; for (j in l) c[j] = l[j]; c.p = i + 1; pos[l.no] = i + 1; chOf[l.no] = l.ch; return c; });
+    // 範囲=from 番から after 番まで。from が無ければ、after の授業と同じ章の始めから
+    function at(after, from) {
+      if (chOf[after] === undefined) return after;
+      var m = 0; ls.forEach(function (l) { if (l.no <= after && (from != null ? l.no >= from : l.ch === chOf[after]) && pos[l.no] > m) m = pos[l.no]; }); return m;
+    }
+    function mv(x) {
+      var c = {}, j, f = null; for (j in x) c[j] = x[j];
+      (x.events || []).forEach(function (e) { (e.lessons || []).forEach(function (n) { if (f === null || n < f) f = n; }); });
+      c.after = at(x.after, f); return c;
+    }
+    for (k in ctx) r[k] = ctx[k];
+    r.lessons = arr; r.pos = pos; r.topics = (ctx.topics || []).map(mv); r.centuries = (ctx.centuries || []).map(mv);
+    if (ctx.vorder && ctx.vorder.after) { r.vorder = { order: ctx.vorder.order, after: {} }; for (k in ctx.vorder.after) r.vorder.after[k] = at(ctx.vorder.after[k]); }
+    return r;
+  };
+  L.nextNo = function (progress, lessons) { // 1周目で次に見る授業の番号(全部終えたら null)
+    var l = L.inOrder({ progress: progress, lessons: lessons }).lessons[progress.lessonDone || 0]; return l ? l.no : null;
+  };
   L.chapterLasts = function (lessons) {
     var last = {}, i; for (i = 0; i < lessons.length; i++) last[lessons[i].ch] = lessons[i].no; return last;
   };
@@ -813,7 +863,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   };
   L.hakushiRetryList = function (progress, today) { // 前日までに2回不合格で、まだ翌日の分が済んでいない題
     var r = [], id, h, h0 = progress.hakushi || {};
-    for (id in h0) { h = h0[id]; if (h.retryFrom && h.retryFrom < today && !h.closed) r.push(id); }
+    for (id in h0) { h = h0[id]; if (!L.isOptTopic(id) && h.retryFrom && h.retryFrom < today && !h.closed) r.push(id); }
     return r.sort();
   };
   // 復習・前日不合格の白紙・採点待ち(どの時期でも最初に出す)
@@ -837,13 +887,13 @@ button.small.vplay{margin:4px 8px 4px 0}
     return buildRounds(ctx, ph);
   };
   function buildR1(ctx) {
+    ctx = L.inOrder(ctx); // ここから先の「何本目」は、番号ではなく見る順
     var plan = L.normPlan(ctx.plan), pg = ctx.progress, step = pg.step || {}, done = step.done || {}, seen = step.videoSeen || {};
     var lessons = ctx.lessons, total = lessons.length, tasks = [], queued = {};
     var lessonDone = pg.lessonDone || 0, startLesson = step.startLesson == null ? lessonDone : step.startLesson;
     var target = step.target == null ? L.dailyTarget({ plan: plan, total: total, lessonDone: lessonDone, today: ctx.today }).target : step.target;
     var todayCount = lessonDone - startLesson, remain = Math.max(0, target - todayCount);
-    var lasts = L.chapterLasts(lessons), byNo = {}, i;
-    for (i = 0; i < lessons.length; i++) byNo[lessons[i].no] = lessons[i];
+    var lasts = {}; lessons.forEach(function (l) { lasts[l.ch] = l.p; }); // 章ごとの、最後に見る授業の順番
     headTasks(ctx, tasks, queued, done); extraTasks(ctx, tasks, exOf(ctx, null, 'round'));
     if (ctx.today >= D.HIST_FROM && ctx.today <= D.R2_END) { // 1周目が遅れていても、終えた授業の歴史総合は 1/12 までに出す
       var hi = L.histItems(ctx, lessonDone), hd = step.hDone || 0, hn = Math.ceil((hi.length + hd) / (L.diffDays(ctx.today, D.R2_END) + 1)) - hd;
@@ -855,7 +905,7 @@ button.small.vplay{margin:4px 8px 4px 0}
 
     function topicTasks(upTo) {
       (ctx.topics || []).forEach(function (t) {
-        if (queued[t.id] || t.after > upTo || t.after <= BASE_LESSON) return;
+        if (queued[t.id] || L.isOptTopic(t.id) || t.after > upTo || t.after <= BASE_LESSON) return;
         if (!L.hakushiNeeded(pg, t)) return;
         if (done['hakushi:' + t.id]) return;
         queued[t.id] = 1; tasks.push({ key: 'hakushi:' + t.id, type: 'hakushi', id: t.id });
@@ -881,19 +931,20 @@ button.small.vplay{margin:4px 8px 4px 0}
     Object.keys(lasts).forEach(function (ch) { if (lasts[ch] <= lessonDone) chapterTasks(+ch); });
     // 動画の途中(見たが問題が未完)は remain に関係なく続ける
     var L0 = lessonDone + 1, maxNo = Math.min(total, lessonDone + remain);
-    if (seen[L0] && maxNo < L0 && L0 <= total) maxNo = L0;
-    for (var no = L0; no <= maxNo; no++) {
-      var ls = byNo[no]; if (!ls) break;
+    if (L0 <= total && seen[lessons[L0 - 1].no] && maxNo < L0) maxNo = L0;
+    for (var p = L0; p <= maxNo; p++) {
+      var ls = lessons[p - 1]; if (!ls) break;
+      var no = ls.no;
       var ids = L.filterByStars(ls.ids || [], ctx.info || {}, plan.stars);
-      if (eve && !seen[no] && evN + ids.length > EVE_Q_MAX) { maxNo = no - 1; break; }
+      if (eve && !seen[no] && evN + ids.length > EVE_Q_MAX) { maxNo = p - 1; break; }
       evN += ids.length;
       if (!seen[no] && !done['video:' + no]) tasks.push({ key: 'video:' + no, type: 'video', no: no, lesson: ls, nq: ids.length });
       if (ids.length && !done['quiz:' + no]) tasks.push({ key: 'quiz:' + no, type: 'quiz', no: no, ids: ids });
-      (vt.after[no] || []).forEach(function (t) { tasks.push(t); }); // その授業の問題の後(白紙の前)
-      var idx = no - startLesson;
-      if (idx % 4 === 0 && no < maxNo && !done['break:' + no]) tasks.push({ key: 'break:' + no, type: 'break', no: no });
-      topicTasks(no); centuryTasks(no);
-      if (lasts[ls.ch] === no) chapterTasks(ls.ch);
+      (vt.after[p] || []).forEach(function (t) { tasks.push(t); }); // その授業の問題の後(白紙の前)
+      var idx = p - startLesson;
+      if (idx % 4 === 0 && p < maxNo && !done['break:' + no]) tasks.push({ key: 'break:' + no, type: 'break', no: no });
+      topicTasks(p); centuryTasks(p);
+      if (lasts[ls.ch] === p) chapterTasks(ls.ch);
     }
     vt.tail.forEach(function (t) { tasks.push(t); }); // 「あとで」は、その日の最後にもう一度
     return { tasks: tasks, next: tasks[0] || null, target: target, startLesson: startLesson, remainLessons: Math.max(0, maxNo - lessonDone) };
@@ -916,8 +967,9 @@ button.small.vplay{margin:4px 8px 4px 0}
   L.r1Left = function (ctx) {
     var pg = ctx.progress || {}, ls = ctx.lessons || [], total = ls.length, r = [];
     if (!total || (pg.lessonDone || 0) < total || ctx.today > D.R2_END) return r;
+    ctx = L.inOrder(ctx); ls = ctx.lessons;
     (ctx.topics || []).forEach(function (t) {
-      if (t.after !== total) return;
+      if (t.after !== total || L.isOptTopic(t.id)) return;
       var h = L.hakushiState(pg, t.id);
       if (L.hakushiNeeded(pg, t) || (h.retryFrom && h.retryFrom < ctx.today && !h.closed)) r.push('hakushi:' + t.id);
     });
@@ -986,7 +1038,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   L.histItems = function (ctx, upTo) { // まだ一度も解いていない空欄だけ。授業 upTo まで
     var out = [], cards = ctx.cards || {};
     ctx.lessons.forEach(function (ls) {
-      if (ls.no > upTo) return;
+      if ((ls.p || ls.no) > upTo) return;
       (ls.ids || []).forEach(function (id) {
         if (id.charAt(0) !== 'R' || !L.isHist(ctx, id)) return;
         var e = ctx.info[id], ask = [];
@@ -1095,7 +1147,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   L.roundTopics = function (ctx, key, maxAfter) { // 区切りまで来た白紙のうち、まだ出していないもの
     var pg = ctx.progress, hk = ((pg.rounds || {})[key] || {}).hk || {};
     return (ctx.topics || []).filter(function (t) {
-      if (t.after > maxAfter || hk[t.id]) return false;
+      if (t.after > maxAfter || hk[t.id] || L.isOptTopic(t.id)) return false;
       return key === 'w' ? true : L.firstTryFailed(pg, t.id);
     });
   };
@@ -1156,7 +1208,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     headTasks(ctx, tasks, queued, done);
     var dt = step.rTag === L.dayTag(ph) && step.rTarget != null ? { mode: step.rMode, target: step.rTarget, behind: !!step.rBehind } : L.dayTarget({ today: ctx.today, plan: ctx.plan, progress: pg, lessons: ctx.lessons, info: ctx.info, cards: ctx.cards, phase: ph });
     var ex = exOf(ctx, ph, dt.mode); extraTasks(ctx, tasks, ex);
-    var vt = L.videoTasks(ctx, pg.lessonDone || 0, pg.lessonDone || 0);
+    var vt = L.videoTasks(L.inOrder(ctx), pg.lessonDone || 0, pg.lessonDone || 0);
     vt.head.forEach(function (t) { tasks.push(t); });
     if (L.checkNeeded(ctx.today, ph, pg)) tasks.push({ key: 'check', type: 'check' });
     var early = 0; ctx.lessons.forEach(function (l) { if (l.ch < LATE_CH) early = Math.max(early, l.no); }); // 近世までの最後の授業
@@ -2028,8 +2080,8 @@ button.small.vplay{margin:4px 8px 4px 0}
       .sort(function (a, b) { return (a.e[0] - b.e[0]) || (a.i - b.i); }).map(function (x) { return x.e; });
   };
   // 区切りの印。done=授業を全部終えた / today=今日の範囲(start の次から target 本)に授業がある
-  L.secMark = function (les, lessonDone, start, target) {
-    les = les || [];
+  L.secMark = function (les, lessonDone, start, target, pos) { // pos=見る順(inOrder の pos)。無ければ番号のまま
+    les = (les || []).map(function (n) { return pos && pos[n] ? pos[n] : n; });
     return {
       done: les.length > 0 && les.every(function (n) { return n <= lessonDone; }),
       today: les.some(function (n) { return n > start && n <= start + target; })
@@ -2205,12 +2257,13 @@ button.small.vplay{margin:4px 8px 4px 0}
     f.q[id] = n; return f;
   };
   // 授業を全部終えた区切り {区切りid: 1}。まだ習っていない区切りの問題は出さない
-  L.learnedSecs = function (nen, lessonDone) {
-    var m = {}; (nen || []).forEach(function (s) { if ((s.les || []).length && s.les.every(function (n) { return n <= lessonDone; })) m[s.id] = 1; }); return m;
+  L.learnedSecs = function (nen, lessonDone, dm) { // dm=見終えた授業(doneMap)。無ければ番号で見る
+    var m = {}; (nen || []).forEach(function (s) { if ((s.les || []).length && s.les.every(function (n) { return dm ? dm[n] : n <= lessonDone; })) m[s.id] = 1; }); return m;
   };
   // list(正誤・史料)を {due:期限の来た id, fresh:まだ出していないもの} に分ける
+  function learned(ctx) { return L.learnedSecs(ctx.nen, (ctx.progress || {}).lessonDone || 0, ctx.lessons && ctx.lessons.length ? L.doneMap(ctx.progress, ctx.lessons) : null); }
   function splitPool(ctx, list) {
-    var ls = L.learnedSecs(ctx.nen, (ctx.progress || {}).lessonDone || 0), q = flowQ(ctx), due = [], fresh = [], old = [];
+    var ls = learned(ctx), q = flowQ(ctx), due = [], fresh = [], old = [];
     (list || []).forEach(function (x) {
       var c = q[x.id];
       if (!c) { if (ls[x.sec]) fresh.push(x); } else if (!c.done && c.due && c.due <= ctx.today) due.push(x); else if (c.done && c.last && L.diffDays(c.last, ctx.today) >= 7) old.push(x);
@@ -2300,8 +2353,10 @@ button.small.vplay{margin:4px 8px 4px 0}
   };
   /* 50字の「なぜ」。flow.q[id] = {ok,ng,due:null,last,done, tries:[{at,date,text,score,pass,pending,…}]} */
   L.nazeOpen = function (c) { return !!c && !c.done && !((c.tries || []).slice(-1)[0] || {}).pending; }; // 1回落ちて、書き直しが残っている
+  L.NAZE_ON = false; // 12/28 本人の指示でやめた(書き直し・採点待ちも出さない)。中身と採点は残してある
   L.nazeNext = function (ctx) {
-    var q = flowQ(ctx), ls = L.learnedSecs(ctx.nen, ctx.progress.lessonDone || 0), last = '', re = null, open = null, fresh = null;
+    if (!L.NAZE_ON) return null;
+    var q = flowQ(ctx), ls = learned(ctx), last = '', re = null, open = null, fresh = null;
     (ctx.naze || []).forEach(function (x) {
       var c = q[x.id], tr = (c && c.tries) || [], e = tr[tr.length - 1];
       if (!c) { if (!fresh && ls[x.sec]) fresh = x; return; }
@@ -2362,8 +2417,8 @@ button.small.vplay{margin:4px 8px 4px 0}
   };
   /* 用語の確認(前の「8割チェック」):習った範囲の★3・★2の全部から。正誤8文と、解いたことのある史料の問い2つを混ぜて、合わせて n 問 */
   L.pickCheck = function (ctx, n, rnd) {
-    var terms = [], q = flowQ(ctx), up = ctx.progress.lessonDone || 0, ls = L.learnedSecs(ctx.nen, up), sh = [];
-    (ctx.lessons || []).forEach(function (l) { if (l.no <= up) (l.ids || []).forEach(function (id) { var e = ctx.info[id]; if (e && e.v) e.v.forEach(function (v, i) { if (v >= 2 && !(e.x && e.x[i])) terms.push(L.blankKey(id, i)); }); }); });
+    var terms = [], q = flowQ(ctx), dm = L.doneMap(ctx.progress, ctx.lessons), ls = learned(ctx), sh = [];
+    (ctx.lessons || []).forEach(function (l) { if (dm[l.no]) (l.ids || []).forEach(function (id) { var e = ctx.info[id]; if (e && e.v) e.v.forEach(function (v, i) { if (v >= 2 && !(e.x && e.x[i])) terms.push(L.blankKey(id, i)); }); }); });
     (ctx.shiryo || []).forEach(function (s) { if (q[s.id]) s.qs.forEach(function (x, i) { sh.push('sh:' + s.id + ':' + i); }); });
     var tf = L.shuffle((ctx.tf || []).filter(function (x) { return ls[x.sec]; }), rnd).slice(0, 8).map(function (x) { return 'tf:' + x.id; }), s2 = L.shuffle(sh, rnd).slice(0, 2);
     return L.shuffle(terms, rnd).slice(0, Math.max(0, n - tf.length - s2.length)).concat(tf, s2);
@@ -2642,13 +2697,14 @@ button.small.vplay{margin:4px 8px 4px 0}
   function newProgress() { return { v: 1, lessonDone: L.BASE_LESSON, step: {}, lessons: {}, touched: [], hakushi: {}, chTest: {}, revDone: {}, rounds: {}, checks: {} }; }
   function phaseNow() { return L.phase(today(), progress, lessonsList().length, plan, L.r1Left({ today: today(), progress: progress, lessons: lessonsList(), topics: INDEX.topics, centuries: INDEX.centuries || [] }).length); }
   function stageNow() { return L.stageFor(today(), plan); } // 白紙・文字入力の水準(01-18 から自動で早稲田)
-  function saveProgress() { Store.save('progress/main', progress); }
+  function saveProgress() { if (INDEX) progress.nextNo = L.nextNo(progress, lessonsList()); Store.save('progress/main', progress); } // nextNo=次に見る授業の番号(管理のチャットが読む)
+  function ordered() { return L.inOrder({ progress: progress, lessons: lessonsList(), topics: INDEX.topics, centuries: INDEX.centuries || [], vorder: INDEX.vorder }); } // 1周目の見る順
   function lessonsList() { return INDEX.lessons; }
   function ensureDay() {
     var t = today(), st = progress.step || {};
     if (st.date === t) return;
     var tg = L.dailyTarget({ plan: plan, total: lessonsList().length, lessonDone: progress.lessonDone, today: t });
-    var seen = {}; Object.keys(st.videoSeen || {}).forEach(function (n) { if (+n > progress.lessonDone) seen[n] = 1; });
+    var dm = L.doneMap(progress, lessonsList()), seen = {}; Object.keys(st.videoSeen || {}).forEach(function (n) { if (!dm[n]) seen[n] = 1; });
     progress.step = { date: t, target: tg.target, startLesson: progress.lessonDone, done: {}, videoSeen: seen, session: null, test: st.test || null, q: 0, ok: 0, minutes: 0, behind: tg.behind, finish: tg.finish, force: false };
   }
   function allCards() { var m = {}, t, k; for (t in cardDocs) for (k in cardDocs[t]) if (k !== '_t') m[k] = cardDocs[t][k]; return m; }
@@ -2852,10 +2908,10 @@ button.small.vplay{margin:4px 8px 4px 0}
     var rate = n ? ok / n : 0, mark = L.markFromRate(rate), st = sameDay() ? progress.step : { done: {} }, text; // 前の日の分は、今日の量に数えない
     if (S.kind === 'lesson') {
       progress.lessons[S.no] = { doneAt: today(), mark: mark, rate: Math.round(rate * 100), q: n, u: Date.now() };
-      progress.lessonDone = Math.max(progress.lessonDone, S.no);
+      L.fixDone(progress, lessonsList());
       st.done['quiz:' + S.no] = 1;
       var ls = lessonsList()[S.no - 1]; st.minutes += (ls ? L.lessonSeconds(ls.sec, plan.speed) : 0) / 60 + n * L.SEC_PER_Q / 60;
-      text = S.no + '本目 ' + mark + '(' + ok + '/' + n + ')';
+      text = '授業' + S.no + ' ' + mark + '(' + ok + '/' + n + ')';
     } else if (S.kind === 'review') { st.done.review = 1; st.minutes += n * L.SEC_PER_Q / 60; text = '復習 ' + ok + '/' + n; }
     else if (S.kind === 'round' && S.owner === 'today') text = finishRoundGroup(ok, n, st);
     else if (S.kind === 'xonly' && S.owner === 'today') {
@@ -2880,11 +2936,11 @@ button.small.vplay{margin:4px 8px 4px 0}
     progress.rounds = r.rounds;
     if (r.mark !== null) { var rec = progress.lessons[m.no] || (progress.lessons[m.no] = {}); rec[m.rk === 'w' ? 'markw' : 'mark2'] = r.mark; rec.u = Date.now(); }
     st.rDone = (st.rDone || 0) + S.items.length; st.minutes += n * L.SEC_PER_Q / 60;
-    return m.no + '本目の範囲 ' + (r.mark || '(つづく)') + '(' + ok + '/' + n + ')';
+    return '授業' + m.no + 'の範囲 ' + (r.mark || '(つづく)') + '(' + ok + '/' + n + ')';
   }
   function sessionView() {
     var it = cur(), q = qById[it.id], list = S.phase === 'main' ? S.items : S.retry, root = h('div');
-    var title = S.kind === 'lesson' ? S.no + '本目の問題' : S.kind === 'review' ? '復習' : S.kind === 'round' ? S.meta.no + '本目の範囲(' + (S.meta.rk === 'w' ? '早稲田期' : '2周目') + ')' : S.kind === 'xonly' ? '×だけ' : S.kind === 'hist' ? '歴史総合' : S.kind === 'once' ? '★3の見直し' : S.kind === 'again' ? '今日の×だけ' : '一問一答';
+    var title = S.kind === 'lesson' ? '授業' + S.no + 'の問題' : S.kind === 'review' ? '復習' : S.kind === 'round' ? '授業' + S.meta.no + 'の範囲(' + (S.meta.rk === 'w' ? '早稲田期' : '2周目') + ')' : S.kind === 'xonly' ? '×だけ' : S.kind === 'hist' ? '歴史総合' : S.kind === 'once' ? '★3の見直し' : S.kind === 'again' ? '今日の×だけ' : '一問一答';
     root.appendChild(h('p', { class: 'kicker', text: title + (S.phase === 'retry' ? '(言えなかった問題をもう一度)' : '') + '  ' + (S.pos + 1) + ' / ' + list.length }));
     var c = h('div', { class: 'card' }), hd = qHead(it.id, q, it.ask, { kind: S.kind, prevId: S.phase === 'main' && S.pos > 0 ? list[S.pos - 1].id : null });
     if (hd) c.appendChild(hd);
@@ -3131,13 +3187,13 @@ button.small.vplay{margin:4px 8px 4px 0}
   function describe(t) {
     switch (t.type) {
       case 'review': return { k: '期限の来た復習', big: '復習 ' + t.n + '問', btn: 'はじめる' };
-      case 'quiz': return { k: t.no + '本目の範囲', big: '一問一答 ' + t.ids.length + '問', btn: 'はじめる' };
-      case 'video': return { k: (t.no) + ' / ' + lessonsList().length, big: t.no + '本目 ' + t.lesson.title, btn: '開く' };
+      case 'quiz': return { k: '授業' + t.no + 'の範囲', big: '一問一答 ' + t.ids.length + '問', btn: 'はじめる' };
+      case 'video': return { k: '1周目 ' + (t.lesson.p || t.no) + ' / ' + lessonsList().length + '本目', big: '授業' + t.no + ' ' + t.lesson.title, btn: '開く' };
       case 'break': return { k: t.rn ? t.rn + '問そろいました' : '4本そろいました', big: '休憩', btn: '休憩を終えた' };
       case 'regrade': return { k: '採点待ちの白紙', big: '白紙の採点:' + topicById(t.id).title, btn: XSV ? '次へ(今夜採点されます)' : '採点する' };
       case 'hakushi': return { k: t.retry ? '前日に不合格だった白紙' : t.round ? '区切りの白紙(もう一度)' : '白紙', big: '白紙:' + ((INDEX.topics.filter(function (x) { return x.id === t.id; })[0] || {}).title || t.id), btn: '白紙を開く' };
       case 'ctest': var s1 = testSave('ctest', t.ch); return { k: INDEX.chapters[t.ch] + 'の章', big: '章のテスト ' + (s1 ? s1.keys.length : 20) + '問', btn: s1 && s1.pos ? 'つづきから(' + (s1.pos + 1) + '問目)' : 'はじめる' };
-      case 'rgroup': return { k: t.no + '本目の範囲', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
+      case 'rgroup': return { k: '授業' + t.no + 'の範囲', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
       case 'xgroup': return { k: '×だけ', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
       case 'hist': return { k: '歴史総合(まだ解いていない問題)', big: '一問一答 ' + t.n + '問', btn: 'はじめる' };
       case 'once': return { k: '前に一度で言えた★3', big: '★3の見直し ' + t.n + '問', btn: 'はじめる' };
@@ -3236,7 +3292,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   function videoView() {
     var l = view.lesson, root = h('div'), sec = l.sec, sp = plan.speed;
     root.appendChild(h('div', { class: 'card' },
-      h('p', { class: 'kicker', text: view.no + ' / ' + lessonsList().length + ' 本目' }),
+      h('p', { class: 'kicker', text: '授業' + view.no + '・1周目 ' + (l.p || view.no) + ' / ' + lessonsList().length + '本目' }),
       h('p', { class: 'big', text: l.title }),
       h('p', { text: '長さ ' + Math.floor(sec / 60) + '分' + (sec % 60) + '秒' }),
       h('p', { text: sp + '倍で ' + L.fmtDur(L.lessonSeconds(sec, sp)) })));
@@ -3254,7 +3310,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     var ids = L.filterByStars(l.ids || [], info, plan.stars);
     st.videoSeen[no] = 1;
     if (!ids.length) {
-      progress.lessons[no] = { doneAt: today(), mark: '', rate: null, q: 0, u: Date.now() }; progress.lessonDone = Math.max(progress.lessonDone, no);
+      progress.lessons[no] = { doneAt: today(), mark: '', rate: null, q: 0, u: Date.now() }; L.fixDone(progress, lessonsList());
       st.minutes += L.lessonSeconds(l.sec, plan.speed) / 60; updateDaily();
     }
     saveProgress(); view = null; render();
@@ -3561,20 +3617,22 @@ button.small.vplay{margin:4px 8px 4px 0}
   function hakushiTab() {
     var root = h('div'); root.appendChild(h('h1', { text: '白紙' }));
     if (!hview) {
-      var q = queue(), pend = [], lst = h('table', { class: 't' });
+      var q = queue(), pend = [], lst = h('table', { class: 't' }), at = {}; ordered().topics.forEach(function (t) { at[t.id] = t.after; });
       INDEX.topics.forEach(function (t) {
+        var opt = L.isOptTopic(t.id), up = at[t.id] <= progress.lessonDone;
         var p = progress.hakushi[t.id] || { tries: [] }, last = p.tries[p.tries.length - 1], isPending = p.tries.some(function (x) { return x.pending; });
-        var status = isPending ? '採点待ち' : p.closed ? (last && last.pass ? '合格 ' + triText(last) : last ? triText(last) : '') : p.retryFrom ? '翌日に再挑戦' : p.tries.length ? triText(last) : (t.after <= progress.lessonDone && t.after > L.BASE_LESSON ? '出番です' : (t.after + '本目のあと'));
+        var status = isPending ? '採点待ち' : p.closed ? (last && last.pass ? '合格 ' + triText(last) : last ? triText(last) : '') : p.retryFrom ? '翌日に再挑戦' : p.tries.length ? triText(last) : opt ? (up ? '任意' : '任意(授業' + t.after + 'まで見た後がおすすめ)') : (up && t.after > L.BASE_LESSON ? '出番です' : ('授業' + t.after + 'のあと'));
         var tr = h('tr', {}, h('td', {}, h('div', { text: t.title }), stageNode(L.lightStages(p.tries))), h('td', { text: status }));
         var isNext = q.next && q.next.type === 'hakushi' && q.next.id === t.id;
-        var can = isPending ? 'pending' : ((!p.closed && (t.after <= progress.lessonDone || p.tries.length)) || (isNext && q.next.round)) ? 'open' : '';
+        var can = isPending ? 'pending' : ((!p.closed && (up || p.tries.length)) || (isNext && q.next.round)) ? 'open' : '';
         var td = h('td'); if (can === 'pending') td.appendChild(XSV ? h('span', { class: 'muted', text: '今夜採点されます' }) : small('採点する', function () { regrade(t.id); }));
         else if (can === 'open' && isNext) td.appendChild(small('書く', function () { hview = { id: t.id, mode: 'idle', round: q.next.round || null }; render(); }));
+        else if (opt && !p.closed) td.appendChild(small('書く', function () { hview = { id: t.id, mode: 'idle', round: null }; render(); window.scrollTo(0, 0); })); // 任意の題は、いつでも自分で開ける
         else if (can !== 'pending' && canAgain(p)) td.appendChild(small('もう一度', function () { hview = { id: t.id, mode: 'idle', again: true, round: null }; render(); window.scrollTo(0, 0); }));
         tr.appendChild(td); lst.appendChild(tr);
       });
       if (!INDEX.topics.length) root.appendChild(h('p', { class: 'muted', text: 'お手本のデータがまだありません。' }));
-      else { root.appendChild(h('p', { class: 'muted', text: '白紙は「きょう」に出た時に書きます。' })); root.appendChild(lst); }
+      else { root.appendChild(h('p', { class: 'muted', text: '白紙は「きょう」に出た時に書きます。「任意」の題(文化)は「きょう」には出ません。やりたい時にここから書けます。' })); root.appendChild(lst); }
       return root;
     }
     var topic = topicById(hview.id);
@@ -3777,7 +3835,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     nv.open = evid; render(); scrollToEv(evid);
   }
   function marks(s) {
-    var st = progress.step, m = L.secMark(s.les, progress.lessonDone, st.startLesson == null ? progress.lessonDone : st.startLesson, st.target || 0);
+    var st = progress.step, m = L.secMark(s.les, progress.lessonDone, st.startLesson == null ? progress.lessonDone : st.startLesson, st.target || 0, ordered().pos);
     return [m.today ? h('span', { class: 'pill now', text: '今日' }) : null, m.done ? h('span', { class: 'pill', text: '学習ずみ' }) : null];
   }
   function yearText(y) { return y <= -10000 ? '約' + Math.round(-y / 10000) + '万年前' : y < 0 ? '紀元前' + (-y) + '年' : y + '年'; }
@@ -3897,7 +3955,8 @@ button.small.vplay{margin:4px 8px 4px 0}
   function secMaterials(s) {
     var w = h('div');
     w.appendChild(h('h2', { text: 'この区切りの授業・復習動画・白紙・一問一答' }));
-    (s.les || []).forEach(function (no) { var l = lessonsList()[no - 1]; if (l) w.appendChild(h('p', { text: '授業 ' + no + '本目 ' + l.title + (no <= progress.lessonDone ? '(ずみ)' : '') })); });
+    var dm = L.doneMap(progress, lessonsList());
+    (s.les || []).forEach(function (no) { var l = lessonsList()[no - 1]; if (l) w.appendChild(h('p', { text: '授業' + no + ' ' + l.title + (dm[no] ? '(ずみ)' : '') })); });
     (s.v || []).forEach(function (v) { var vl = vLabel(v); w.appendChild(h('p', {}, playBtn(v), vl.big + (((progress.vid || {})[v] || {}).seen ? '(見た)' : ''), h('span', { class: 'note', text: ' ' + vl.sub }))); });
     (s.tp || []).forEach(function (id) { var t = topicById(id); if (t) w.appendChild(h('p', { text: '白紙 ' + t.title })); });
     var msg = h('p', { class: 'muted' });
@@ -3965,7 +4024,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     root.appendChild(h('p', { class: 'muted', text: '世紀を選ぶと年表が開きます。' }));
     var tb = h('table', { class: 't' });
     cs.forEach(function (c) {
-      var d = done[c.id], tr = h('tr', { class: 'clickable' }, h('td', {}, h('b', { text: c.label }), h('div', { class: 'note', text: (c.era || '') + (c.after ? '・' + c.after + '本目まで' : '') })),
+      var d = done[c.id], tr = h('tr', { class: 'clickable' }, h('td', {}, h('b', { text: c.label }), h('div', { class: 'note', text: (c.era || '') + (c.after ? '・授業' + c.after + 'まで' : '') })),
         h('td', { text: d ? '済 ' + d.at.slice(5) : '' }), h('td', {}, small('開く', function () { startFlow({ owner: 'free', cid: c.id }); })));
       tb.appendChild(tr);
     });
@@ -4240,8 +4299,9 @@ button.small.vplay{margin:4px 8px 4px 0}
     root.appendChild(h('p', { text: '用語の確認(2月1日):' + (ck ? ck.score + ' / ' + ck.n + (ck.pass ? '  合格' : '  不合格') : 'まだ') }));
     root.appendChild(h('h2', { text: '章ごとの本数' }));
     var t1 = h('table', { class: 't' });
-    Object.keys(INDEX.chapters).forEach(function (ch) {
-      var inCh = ls.filter(function (l) { return l.ch === +ch; }), dn = inCh.filter(function (l) { return l.no <= progress.lessonDone; }).length;
+    var dm = L.doneMap(progress, ls);
+    L.ORDER_CH.forEach(function (ch) { // 1周目で見る順
+      var inCh = ls.filter(function (l) { return l.ch === +ch; }), dn = inCh.filter(function (l) { return dm[l.no]; }).length;
       t1.appendChild(h('tr', {}, h('td', { text: INDEX.chapters[ch] }), h('td', { text: dn + ' / ' + inCh.length })));
     });
     root.appendChild(t1);
@@ -4257,14 +4317,14 @@ button.small.vplay{margin:4px 8px 4px 0}
     root.appendChild(h('p', { text: '×の残り(まだ外れていない空欄):' + ngLeft + '個' }));
     var xl = ls.filter(function (l) { return (progress.lessons[l.no] || {}).mark === '×'; });
     if (xl.length) root.appendChild(h('p', { class: 'note', text: '×の授業:' + xl.map(function (l) { return l.no; }).join('、') }));
-    var rv = L.revVideos(INDEX.vorder, progress.lessonDone); // 題の after ではなく try\video_order.json の順と授業番号
+    var rv = L.revVideos(ordered().vorder, progress.lessonDone); // 題の after ではなく try\video_order.json の順と授業番号
     if (rv.length) {
       root.appendChild(h('h2', { text: canPlay() ? '復習動画' : 'PCで見られる復習動画' })); root.appendChild(h('p', { class: 'note', text: '範囲を見終えたもの(見る順)。' + (canPlay() ? '「再生」でここで見られます(スマホでも)。' + (XSV ? L.VIDEO_SIZE + '。' : '') + 'PCの' : '') + '置き場所:' + L.VIDEO_PLACE }));
       var box4 = h('div');
       rv.forEach(function (x) {
         var seen = !!((progress.vid || {})[x.v] || {}).seen, pl = L.pageLabel(INDEX.vpages && INDEX.vpages[x.v]);
         box4.appendChild(h('div', { class: 'vrow' },
-          h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: [x.after + '本目の後', pl].filter(Boolean).join('・') }), playBtn(x.v)),
+          h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: ['授業' + INDEX.vorder.after[x.v] + 'の後', pl].filter(Boolean).join('・') }), playBtn(x.v)),
           small('まだ', function () { setSeen(x.v, false); }, !seen), small('見た', function () { setSeen(x.v, true); }, seen)));
       });
       root.appendChild(box4);
@@ -4338,7 +4398,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   function onSession() { return !!S && tab === (S.owner === 'free' ? 'quiz' : 'today'); }
   function takeProgress(d) {
     var own = S && S.owner === 'today', m = L.mergeProgress(progress, d, { session: own && S.items ? sessionToSave() : null, test: own && S.keys && !S.done ? testToSave() : null });
-    progress = m.p; Store.docs['progress/main'] = progress; Store.saved['progress/main'] = JSON.stringify(d); hak = {};
+    progress = L.fixDone(m.p, lessonsList()); Store.docs['progress/main'] = progress; Store.saved['progress/main'] = JSON.stringify(d); hak = {};
     if (S && S.undo) S.undo.forEach(function (u) { if (u.prog) u.prog = L.progSnap(progress); }); // 「1つ戻す」で、届いた記録まで戻さない
     if (view && view.undoS) view.undoS = null;
     if (m.more) saveProgress();
@@ -4373,7 +4433,7 @@ button.small.vplay{margin:4px 8px 4px 0}
       INDEX = await fetchJson('./data/index.json'); buildInfo(); L.setKnown(INDEX.known);
       var p = await Store.load('plan/current'); if (p) plan = L.normPlan(p);
       progress = await Store.load('progress/main'); if (!progress) progress = newProgress();
-      progress = L.normProgress(progress); // 古い記録にも rounds・checks を足す(中身は変えない)
+      progress = L.fixDone(L.normProgress(progress), lessonsList()); // 古い記録にも rounds・checks を足す(中身は変えない)
       await Promise.all(progress.touched.map(async function (t) { cardDocs[t] = (await Store.load('cards/' + t)) || {}; }));
       ensureDay(); ensureVid();
       if (progress.step.session) await resumeSession();
