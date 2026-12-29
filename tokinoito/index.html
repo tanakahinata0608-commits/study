@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"0dd1dd2dac35"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"410dc177355a"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -2222,20 +2222,40 @@ button.small.vplay{margin:4px 8px 4px 0}
      from=この機能を入れた時に終えていた授業。f=流れで見た / r=「もう一度見るとよい」で出た */
   var VID_MAX = 6, VID_WEAK_N = 10, VID_WEAK_RATE = 0.6, VID_WEAK_DAYS = 3;
   L.VID_MAX = VID_MAX;
+  /* 12/29 共通テストの後の2周目(本人の希望)。1/18〜2/12 で全部をもう一度。見たかどうかは、見た日が 1/18 以降かで決める(記録の形は同じ)。
+     まだ1回も見ていない動画が先、その後は古い時代から順に。1日の量は、残りの長さを残りの日で割った分(VID2_MAX 分まで)。2/12 に残った分は 2/17 まで出す */
+  var VID2_FROM = '2027-01-18', VID2_TO = '2027-02-12', VID2_END = '2027-02-17', VID2_MAX = 20;
+  L.VID2_FROM = VID2_FROM;
+  // 返り値 {today:[今日の分。今日見たものを先頭に含む], rest:[明日より後の分], done, total}。期間の外は null。ctx は L.inOrder を通したもの
+  L.vidRound2 = function (ctx) {
+    if (ctx.today < VID2_FROM || ctx.today > VID2_END) return null;
+    var pg = ctx.progress || {}, vid = pg.vid || {}, vo = ctx.vorder || {}, lv = ctx.vlen || {}, seen = [], fresh = [], again = [], done = 0, total = 0, no = {};
+    (ctx.lessons || []).forEach(function (l) { no[l.p || l.no] = l.no; }); // 2周目は時代の順(授業の番号の順)
+    (vo.order || []).forEach(function (v) {
+      var a = vo.after[v], s = (vid[v] || {}).seen; if (typeof a !== 'number' || a > (pg.lessonDone || 0)) return; total++;
+      if (s === ctx.today) { seen.push(v); done++; } else if (s && s >= VID2_FROM) done++; else (s ? again : fresh).push([v, no[a] || a]);
+    });
+    function byOrder(l) { return l.map(function (x, i) { return [x, i]; }).sort(function (p, q) { return (p[0][1] - q[0][1]) || (p[1] - q[1]); }).map(function (x) { return x[0][0]; }); }
+    function mins(l) { return l.reduce(function (s, v) { return s + (lv[v] || 1); }, 0); }
+    var todo = byOrder(fresh).concat(byOrder(again)), off = L.normPlan(ctx.plan).offDays, days = Math.max(1, L.countStudyDays(ctx.today, VID2_TO, off)), sum = mins(seen), goal = Math.min(VID2_MAX, (sum + mins(todo)) / days), n = 0;
+    while (n < todo.length && seen.length + n < VID_MAX && sum + (lv[todo[n]] || 1) / 2 <= goal) sum += lv[todo[n++]] || 1;
+    return { today: seen.concat(todo.slice(0, n)), rest: todo.slice(n), done: done, total: total };
+  };
   function vidCopy(vid) { var r = {}, k; for (k in (vid || {})) r[k] = vid[k]; return r; }
   L.vidStart = function (vid, lessonDone, today, now) { // 初回だけ。変えた時は新しい記録、そうでなければ null
     if (vid && vid.from) return null;
     var r = vidCopy(vid); r.from = { n: lessonDone, at: today, u: now }; return r;
   };
   L.vidSeen = function (vid, v, today, now, o) {
-    var r = vidCopy(vid), e = { seen: today, u: now }, lt = vidCopy(r.later);
+    var r = vidCopy(vid), e = { seen: today, u: now }, lt = vidCopy(r.later), old = r[v] || {};
+    if (today >= VID2_FROM) { var p1 = old.seen && old.seen < VID2_FROM ? old.seen : old.p; if (p1) e.p = p1; } // 2周目:1周目に見た日も残す
     if (o && o.flow) e.f = 1;
     if (o && o.rec) e.r = 1;
     r[v] = e;
     if (lt[v]) { lt[v] = { d: '', n: 0, u: now }; r.later = lt; }
     return r;
   };
-  L.vidUnseen = function (vid, v, now) { var r = vidCopy(vid); r[v] = { seen: '', u: now }; return r; };
+  L.vidUnseen = function (vid, v, now) { var r = vidCopy(vid); r[v] = { seen: (r[v] || {}).p || '', u: now }; return r; };
   L.vidLater = function (vid, v, today, now, rec) {
     var r = vidCopy(vid), lt = vidCopy(r.later), old = lt[v];
     lt[v] = { d: today, n: old && old.d === today ? (old.n || 0) + 1 : 1, u: now };
@@ -2259,6 +2279,28 @@ button.small.vplay{margin:4px 8px 4px 0}
     return Object.keys(sum).filter(function (k) { return sum[k][0] >= VID_WEAK_N && sum[k][1] / sum[k][0] < VID_WEAK_RATE; })
       .sort(function (a, b) { return (sum[a][1] / sum[a][0] - sum[b][1] / sum[b][0]) || (a < b ? -1 : 1); });
   };
+  /* 12/29 「もう一度見るとよい」動画と、その優先順位(本人の希望)。見た日の翌日から後(直近7日)に、その範囲を10問以上解いて正答率60%未満のもの。
+     順位:正答率が低い → 間違えた数が多い → 前に見た日が古い → 動画の番号。見直すと、その翌日からの成績で判定し直す。返り値 [{v, rate(0〜1), n, ng}] */
+  var AGAIN_DAYS = 7;
+  L.againVideos = function (vid, nen, today) {
+    var out = [], got = {}, q = (vid || {}).q || {};
+    (nen || []).forEach(function (s) {
+      (s.v || []).forEach(function (v) {
+        var at = ((vid || {})[v] || {}).seen, n = 0, ok = 0, i, d, c; if (!at || at >= today) return;
+        for (i = 0; i < AGAIN_DAYS; i++) { d = L.addDays(today, -i); if (d <= at) break; c = (q[d] || {})[s.id]; if (c) { n += c[0]; ok += c[1]; } }
+        if (n < VID_WEAK_N || ok / n >= VID_WEAK_RATE) return;
+        var x = { v: v, rate: ok / n, n: n, ng: n - ok, at: at };
+        if (!got[v] || x.rate < got[v].rate) got[v] = x; // 2つの範囲にまたがる動画は、低い方
+      });
+    });
+    Object.keys(got).forEach(function (v) { out.push(got[v]); });
+    return out.sort(function (a, b) { return (a.rate - b.rate) || (b.ng - a.ng) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0) || (a.v < b.v ? -1 : 1); });
+  };
+  // 続けて再生する時の次の動画。ids=始めた時の一覧、v=今の動画。今日もう見たものは飛ばす。無ければ null
+  L.videoNext = function (ids, v, vid, today) {
+    var i = (ids || []).indexOf(v), r = (ids || []).slice(i + 1).filter(function (x) { return ((vid || {})[x] || {}).seen !== today; });
+    return i < 0 ? null : r[0] || null;
+  };
   /* 動画の画面に出すもの(12/28)。now=今の範囲でまだ見ていない(night=今日の授業の分で今夜見る / left=前の日までの残りで、今日の流れにも出る) / old=流れに入れる前に通り過ぎて、まだ見ていない /
      again=見たけれど、最近その範囲の正答率が低い / next=この後の授業で見られるようになるもの(近い順) / seen=見たもの */
   L.videoPlan = function (ctx0) {
@@ -2267,10 +2309,16 @@ button.small.vplay{margin:4px 8px 4px 0}
       var a = vo.after[v], x = { v: v, after: ctx0.vorder.after[v], p: a, len: (ctx.vlen || {})[v] || 0 }; if (typeof a !== 'number') return;
       if ((vid[v] || {}).seen) { x.at = vid[v].seen; r.seen.push(x); } else if (a > done) r.next.push(x); else if (a > from) { r.now.push(x); (a > first ? r.night : r.left).push(x); } else r.old.push(x);
     });
-    L.weakSections(vid, ctx.today).forEach(function (sid) {
-      (ctx.nen || []).forEach(function (s) { if (s.id === sid) (s.v || []).forEach(function (v) { r.seen.forEach(function (x) { if (x.v === v && x.at !== ctx.today && r.again.indexOf(x) < 0) r.again.push(x); }); }); });
+    L.againVideos(vid, ctx.nen, ctx.today).forEach(function (a) {
+      r.seen.forEach(function (x) { if (x.v === a.v) { x.rate = a.rate; x.n = a.n; r.again.push(x); } });
     });
     r.next = r.next.map(function (x, i) { return [x, i]; }).sort(function (a, b) { return (a[0].p - b[0].p) || (a[1] - b[1]); }).map(function (x) { return x[0]; });
+    var r2 = L.vidRound2(ctx);
+    if (r2) { // 2周目の間は、今日の分とこの後の分にまとめる
+      var row = function (v) { return { v: v, after: ctx0.vorder.after[v], p: vo.after[v], len: (ctx.vlen || {})[v] || 0, at: (vid[v] || {}).seen || '' }; };
+      r.r2 = { today: r2.today.filter(function (v) { return (vid[v] || {}).seen !== ctx.today; }).map(row), rest: r2.rest.map(row), done: r2.done, total: r2.total };
+      r.old = []; r.now = []; r.night = []; r.left = [];
+    }
     r.min = r.now.reduce(function (s, x) { return s + x.len; }, 0); r.nightMin = r.night.reduce(function (s, x) { return s + x.len; }, 0);
     return r;
   };
@@ -2287,21 +2335,23 @@ button.small.vplay{margin:4px 8px 4px 0}
     var after = vo.after || {}, later = vid.later || {}, today = ctx.today, from = vid.from ? vid.from.n : null, list = [], picked = {}, rec = null;
     function seenBefore(v) { var e = vid[v]; return !!(e && e.seen && e.seen !== today); }
     function add(v, r) { picked[v] = 1; list.push({ v: v, rec: r }); }
-    if (from !== null) vo.order.forEach(function (v) { var a = after[v]; if (typeof a === 'number' && a > from && a <= first && !seenBefore(v)) add(v, false); });
-    vo.order.forEach(function (v) { // 正答率の低い範囲の1本:今日もう出したもの・前の日に「あとで」にしたもの
+    var r2 = L.vidRound2(ctx);
+    if (r2) r2.today.forEach(function (v) { add(v, false); });
+    if (from !== null && !r2) vo.order.forEach(function (v) { var a = after[v]; if (typeof a === 'number' && a > from && a <= first && !seenBefore(v)) add(v, false); });
+    if (!r2) vo.order.forEach(function (v) { // 正答率の低い範囲の1本:今日もう出したもの・前の日に「あとで」にしたもの
       var e = vid[v], l = later[v]; if (picked[v] || rec) return;
       if ((e && e.seen === today && e.r) || (l && l.d && l.r && !(e && e.seen))) rec = v;
     });
-    if (!rec) L.weakSections(vid, today).some(function (id) {
+    if (!rec && !r2) L.weakSections(vid, today).some(function (id) {
       var sec = (ctx.nen || []).filter(function (s) { return s.id === id; })[0];
       return ((sec && sec.v) || []).some(function (v) { if (picked[v] || !(after[v] <= first) || (vid[v] || {}).seen) return false; rec = v; return true; });
     });
     if (rec) add(rec, true);
     list = list.slice(0, VID_MAX);
     list.forEach(function (x, i) {
-      var l = later[x.v], late = l && l.d === today; if ((vid[x.v] || {}).seen) return;
+      var l = later[x.v], late = l && l.d === today, sn = (vid[x.v] || {}).seen; if (r2 ? sn === today : sn) return;
       if (late && l.n >= 2) return; // 2回目の「あとで」は翌日まで出さない
-      var t = { key: 'rvid:' + x.v, type: 'rvideo', v: x.v, rec: x.rec, len: (ctx.vlen || {})[x.v] || 0, i: i, m: list.length }, at = first + Math.ceil((i + 1) * (maxNo - first) / (list.length + 1));
+      var t = { key: 'rvid:' + x.v, type: 'rvideo', v: x.v, rec: x.rec, len: (ctx.vlen || {})[x.v] || 0, i: i, m: list.length, r2: !!r2 }, at = first + Math.ceil((i + 1) * (maxNo - first) / (list.length + 1));
       if (late) res.tail.push(t); else if (at <= lessonDone) res.head.push(t); else (res.after[at] || (res.after[at] = [])).push(t);
     });
     return res;
@@ -3196,19 +3246,37 @@ button.small.vplay{margin:4px 8px 4px 0}
   function canPlay() { return !XSV || typeof window.JP_VIDEO_SRC === 'function'; }
   var vGate = L.videoGate(function (v) { return typeof window.JP_VIDEO_SRC === 'function' ? window.JP_VIDEO_SRC(v) : Promise.resolve(L.videoSrc(v, INDEX.vurl)); });
   function vLabel(v) { var l = L.videoLabel(v, (INDEX.vtitle || {})[v], (INDEX.vlen || {})[v], (INDEX.vfile || {})[v], canPlay()); if (!canPlay()) l.sub += '(置き場所:' + L.VIDEO_PLACE + ')'; else if (XSV) l.sub += '。' + L.VIDEO_SIZE; return l; }
-  function playBtn(v) { return canPlay() ? h('button', { class: 'small vplay', type: 'button', 'aria-label': '復習動画 ' + v + ' を再生', text: '再生', onclick: function () { openPlayer(v, function () { markSeen(v); }); } }) : null; }
+  // 続けて再生する時の「次」。ids=画面に並んでいる順
+  function nextOf(ids) { return ids ? function (v) { var n = L.videoNext(ids, v, progress.vid, today()); return n ? { v: n, seen: function () { markSeen(n); } } : null; } : null; }
+  function playBtn(v, ids) { return canPlay() ? h('button', { class: 'small vplay', type: 'button', 'aria-label': '復習動画 ' + v + ' を再生', text: '再生', onclick: function () { openPlayer(v, function () { markSeen(v); }, nextOf(ids)); } }) : null; }
   function markSeen(v) { ensureVid(); progress.vid = L.vidSeen(progress.vid, v, today(), Date.now()); saveProgress(); updateDaily(); render(); }
   function videoPlan() { return L.videoPlan({ today: today(), progress: progress, lessons: lessonsList(), vorder: INDEX.vorder || { after: {}, order: [] }, vlen: INDEX.vlen || {}, nen: nenList() }); }
   function vposAll() { var o = null; try { o = JSON.parse(lsGet('jp:vpos') || '{}'); } catch (e) { o = null; } return o && typeof o === 'object' ? o : {}; }
   function vposSave(v, t) { var o = vposAll(); if (t > 0) o[v] = Math.floor(t); else delete o[v]; lsSet('jp:vpos', JSON.stringify(o)); }
   // 画面全体にかぶせる(下の画面が描き直されても、再生は止まらない)。onSeen=「見た」を押した時
-  function openPlayer(v, onSeen, auto) { // auto=「次の動画へ」で開いた時。読めたらすぐ再生する
+  // getNext(v)=見終えた後に続けて再生するもの {v, seen}。無ければ null。iPhone で続けて再生できるように、同じ video に次を読み込む
+  function openPlayer(v, onSeen, getNext, auto) { // auto=読めたらすぐ再生する
     if (pv) closePlayer();
-    var prevFocus = document.activeElement, rate = +lsGet('jp:vrate') || 1, lb = vLabel(v), last = 0, ok = false, done = false, tm = null, gone = false, fixTo = 0;
+    var prevFocus = document.activeElement, rate = +lsGet('jp:vrate') || 1, last = 0, ok = false, done = false, tm = null, gone = false, fixTo = 0, live = false, nx = null, nt = null;
     if (L.VIDEO_RATES.indexOf(rate) < 0) rate = 1;
     var vd = h('video', { controls: '', playsinline: '', preload: 'metadata' });
-    var msg = h('p', { class: 'muted', role: 'status' }), marked = false, nextV = null, watched = vposAll()[v] || 0, lastT = 0;
-    var seenB = btn('見た', function () { var n = nextV, m = marked; closePlayer(); if (!m) onSeen(); else if (n) openPlayer(n, function () { markSeen(n); }, true); }, 'sec');
+    var msg = h('p', { class: 'muted', role: 'status' }), marked = false, watched = 0, lastT = 0, head = h('p', { class: 'q' });
+    var seenB = btn('見た', function () { if (marked && nx) { goNext(); return; } var m = marked; closePlayer(); if (!m) onSeen(); }, 'sec');
+    var stayB = btn('続けて再生しない', function () { stopNext(); msg.textContent = '自動の再生を止めました。'; }, 'sec'); stayB.style.display = 'none';
+    function stopNext() { clearTimeout(nt); nt = null; stayB.style.display = 'none'; }
+    function goNext() { var n = nx; stopNext(); if (n && !gone) load(n.v, n.seen, true); }
+    function waitNext() { // 3秒待って次へ。その間は止められる
+      stopNext(); seenB.className = 'btn'; seenB.textContent = nx ? 'すぐ次へ' : 'おわる';
+      if (nx) { msg.textContent = '「見た」に記録しました。3秒後に、次の「' + vLabel(nx.v).big + '」を再生します。'; stayB.style.display = ''; nt = setTimeout(goNext, 3000); }
+      else msg.textContent = '「見た」に記録しました。' + (getNext ? '続けて見る動画は、これで終わりです。' : '');
+    }
+    function load(nv, seen, au) {
+      stopNext(); clearTimeout(tm); v = nv; onSeen = seen; auto = au; nx = null; live = ok = done = marked = false; last = lastT = 0; watched = vposAll()[v] || 0;
+      head.textContent = vLabel(v).big; box.setAttribute('aria-label', head.textContent); seenB.textContent = '見た'; seenB.className = 'btn sec';
+      vd.style.display = ctl.style.display = rates.style.display = ''; msg.className = 'muted'; msg.textContent = '動画を読み込んでいます…'; pl.textContent = '読み込み中'; pl.disabled = true;
+      tm = setTimeout(function () { if (!ok && !vd.error && !gone) msg.textContent = '読み込みに時間がかかっています。開けない時は、PCの「' + L.VIDEO_PLACE + '」の ' + ((INDEX.vfile || {})[v] || v) + ' を見てください。'; }, 10000);
+      if (vGate.open(v, function (u) { live = true; vd.src = u; }, bad) === 'wait') msg.textContent = '前の動画の読み込みが終わるのを待っています…';
+    }
     var pl = btn('再生', toggle), rates = h('div', { class: 'vrates' });
     function toggle() { if (!ok) return; if (vd.paused) { var p = vd.play(); fixTo = Date.now() + 1500; if (p && p.catch) p.catch(playNg); } else vd.pause(); }
     function playNg(e) { // iPhone で断られた時などは、もう一度押してもらう
@@ -3236,32 +3304,33 @@ button.small.vplay{margin:4px 8px 4px 0}
     vd.addEventListener('ratechange', function () { // 読み込みや再生の始めに戻された時は入れ直す。それ以外は、本人が動画の側で変えた
       if (vd.playbackRate === rate || !ok) return; if (Date.now() < fixTo) vd.playbackRate = rate; else setRate(vd.playbackRate);
     });
-    vd.addEventListener('play', function () { msg.textContent = ''; pl.textContent = '止める'; if (done) { done = false; seenB.className = 'btn sec'; } });
-    vd.addEventListener('pause', function () { pl.textContent = '再生'; keep(); });
-    vd.addEventListener('timeupdate', function () { var dt = vd.currentTime - lastT; if (dt > 0 && dt < 3 * rate) watched += dt; lastT = vd.currentTime; if (Math.abs(vd.currentTime - last) >= 5) { last = vd.currentTime; keep(); } });
-    vd.addEventListener('ended', function () { done = true; vposSave(v, 0); seenB.className = 'btn'; msg.textContent = '最後まで見ました。「見た」を押すと記録します。';
-      if (!marked && L.videoEnough(watched, vd.duration)) { // 最後まで見た時は、押さなくても記録する
-        marked = true; onSeen(); var p2 = videoPlan(), n2 = vqueue(p2)[0]; nextV = n2 ? n2.v : null;
-        msg.textContent = '最後まで見たので、「見た」に記録しました。学習の流れにはもう出ません。'; seenB.textContent = nextV ? '次の動画へ(約' + n2.len + '分)' : 'おわる';
+    vd.addEventListener('play', function () { stopNext(); msg.textContent = ''; pl.textContent = '止める'; if (done) { done = false; seenB.className = 'btn sec'; } });
+    vd.addEventListener('seeking', function () { if (nt) { stopNext(); msg.textContent = ''; } });
+    vd.addEventListener('pause', function () { if (!ok) return; pl.textContent = '再生'; keep(); });
+    vd.addEventListener('timeupdate', function () { if (!ok) return; var dt = vd.currentTime - lastT; if (dt > 0 && dt < 3 * rate) watched += dt; lastT = vd.currentTime; if (Math.abs(vd.currentTime - last) >= 5) { last = vd.currentTime; keep(); } });
+    vd.addEventListener('ended', function () { if (!ok) return; done = true; vposSave(v, 0); seenB.className = 'btn'; msg.textContent = '最後まで見ました。「見た」を押すと記録します。';
+      if (marked || L.videoEnough(watched, vd.duration)) { // 最後まで見た時は、押さなくても記録して、次を再生する
+        if (!marked) { marked = true; onSeen(); nx = getNext ? getNext(v) : null; } waitNext();
       }
- if (document.fullscreenElement) document.exitFullscreen(); seenB.focus(); });
-    vd.addEventListener('error', bad); pl.textContent = '読み込み中'; pl.disabled = true; msg.textContent = '動画を読み込んでいます…';
-    tm = setTimeout(function () { if (!ok && !vd.error && !gone) msg.textContent = '読み込みに時間がかかっています。開けない時は、PCの「' + L.VIDEO_PLACE + '」の ' + ((INDEX.vfile || {})[v] || v) + ' を見てください。'; }, 10000);
+      if (!nx) { if (document.fullscreenElement) document.exitFullscreen(); else if (vd.webkitDisplayingFullscreen && vd.webkitExitFullscreen) vd.webkitExitFullscreen(); } // 次がある時は、画面いっぱいのまま続ける
+      seenB.focus();
+    });
+    function onErr() { if (live) bad(); }
+    vd.addEventListener('error', onErr);
     function onKey(e) { // 下の画面(一問一答など)のキーは、再生の間は効かない
       var a = L.videoKey(e); if (e.key === 'Tab' || e.key === 'Enter' || (a === 'close' && document.fullscreenElement)) { e.stopPropagation(); return; }
       e.stopPropagation(); if (!a) return; e.preventDefault();
       if (a === 'close') closePlayer(); else if (a === 'toggle') { if (!e.repeat) toggle(); } else seek(a === 'back' ? -10 : 10);
     }
-    var box = h('div', { class: 'vbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': lb.big }, h('div', { class: 'vin' },
-      h('p', { class: 'q', text: lb.big }), vd, msg, ctl, rates, h('div', { class: 'vctl' }, btn('閉じる', function () { closePlayer(); }, 'sec'), seenB),
+    var box = h('div', { class: 'vbox', role: 'dialog', 'aria-modal': 'true' }, h('div', { class: 'vin' },
+      head, vd, msg, stayB, ctl, rates, h('div', { class: 'vctl' }, btn('閉じる', function () { closePlayer(); }, 'sec'), seenB),
       h('p', { class: 'note', text: 'キー:空白=再生/止める、←→=10秒' })));
     document.addEventListener('keydown', onKey, true); document.addEventListener('visibilitychange', keep); window.addEventListener('pagehide', keep);
     pv = { close: function () {
-      keep(); ok = false; gone = true; clearTimeout(tm); vGate.close(); document.removeEventListener('keydown', onKey, true); document.removeEventListener('visibilitychange', keep); window.removeEventListener('pagehide', keep);
-      vd.removeEventListener('error', bad); vd.pause(); vd.removeAttribute('src'); vd.load(); box.remove(); if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+      keep(); ok = false; gone = true; clearTimeout(tm); clearTimeout(nt); vGate.close(); document.removeEventListener('keydown', onKey, true); document.removeEventListener('visibilitychange', keep); window.removeEventListener('pagehide', keep);
+      vd.removeEventListener('error', onErr); vd.pause(); vd.removeAttribute('src'); vd.load(); box.remove(); if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
     } };
-    setRate(rate); document.body.appendChild(box); (pl.disabled ? box.querySelector('.vctl:last-of-type .btn') : pl).focus();
-    if (vGate.open(v, function (u) { vd.src = u; }, bad) === 'wait') msg.textContent = '前の動画の読み込みが終わるのを待っています…';
+    setRate(rate); document.body.appendChild(box); load(v, onSeen, auto); (pl.disabled ? box.querySelector('.vctl:last-of-type .btn') : pl).focus();
   }
   function closePlayer() { var p = pv; pv = null; if (p) p.close(); }
 
@@ -3286,10 +3355,11 @@ button.small.vplay{margin:4px 8px 4px 0}
       case 'naze': return { k: t.regrade ? '採点待ち' : '短い文で書く', big: t.regrade ? '「なぜ」の採点' : '「なぜ」を書く 1題', btn: t.regrade ? '採点する' : 'はじめる' };
       case 'century': { var cc = centuryById(t.id) || {}; return { k: t.round ? '区切りの世紀(並べ替えだけ)' : '世紀の流れ', big: (cc.label || t.id) + (cc.era ? ' ' + cc.era : ''), btn: 'はじめる' }; }
       case 'flowreview': return { k: '期限の来た2択と並べ替え', big: '流れの復習 ' + t.n + '問', btn: 'はじめる' };
-      case 'rvideo': var vl = vLabel(t.v); return { k: t.rec ? '正答率が低い範囲の復習動画' : '前の日までの復習動画', big: vl.big, sub: vl.sub, btn: '見た' };
+      case 'rvideo': var vl = vLabel(t.v); return { k: t.r2 ? '復習動画の2周目' : t.rec ? '正答率が低い範囲の復習動画' : '前の日までの復習動画', big: vl.big, sub: vl.sub, btn: '見た' };
     }
     return { k: '', big: '', btn: '' };
   }
+  function taskNext() { var t = L.buildQueue(makeCtx()).next; return t && t.type === 'rvideo' ? { v: t.v, seen: function () { doTask(t); } } : null; } // 流れの中では、次の課題も動画の時だけ続ける
   function doTask(t) {
     var st = progress.step;
     if (t.type === 'review') {
@@ -3355,7 +3425,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     } else {
       var d = describe(next);
       c.appendChild(h('p', { class: 'kicker', text: d.k })); c.appendChild(h('p', { class: 'big', text: d.big })); if (d.sub) c.appendChild(h('p', { class: 'note', text: d.sub })); root.appendChild(c);
-      if (next.type === 'rvideo' && canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(next.v, function () { doTask(next); }); }));
+      if (next.type === 'rvideo' && canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(next.v, function () { doTask(next); }, taskNext); }));
       root.appendChild(btn(d.btn, function () { doTask(next); }, next.type === 'rvideo' && canPlay() ? 'sec' : ''));
       if (next.type === 'rvideo') root.appendChild(btn('あとで', function () { progress.vid = L.vidLater(progress.vid, next.v, today(), Date.now(), next.rec); saveProgress(); render(); }, 'sec'));
     }
@@ -4420,16 +4490,20 @@ button.small.vplay{margin:4px 8px 4px 0}
   /* ---------- 動画(12/28):見る復習動画だけを、すぐ再生できる形で ---------- */
   function videoLink(main) {
     var p = videoPlan(), n = p.night.length;
-    return btn(n ? '今夜見る復習動画 ' + n + '本(約' + p.nightMin + '分)' : p.left.length ? '復習動画(前の日までの残り ' + p.left.length + '本)' : '復習動画(今の範囲は全部見ました)', function () { goTab('video'); }, main ? '' : 'sec');
+    if (p.r2) return btn(p.r2.today.length ? '復習動画の2周目(今日の残り ' + p.r2.today.length + '本)' : '復習動画(2周目 ' + p.r2.done + ' / ' + p.r2.total + '本)', function () { goTab('video'); }, 'sec');
+    return btn(n ? '今夜見る復習動画 ' + n + '本(約' + p.nightMin + '分)' : p.left.length ? '復習動画(前の日までの残り ' + p.left.length + '本)' : p.again.length ? 'もう一度見るとよい復習動画 ' + p.again.length + '本' : '復習動画(今の範囲は全部見ました)', function () { goTab('video'); }, main ? '' : 'sec');
   }
   // 「次に見る」の順。今日の課題が残っている間は前の日までの残りから、終わったら今夜の分から
-  function vqueue(p) { return (todayDone() ? p.night.concat(p.left) : p.left.concat(p.night)).concat(p.old); }
+  // short=続けて再生する分だけ(前の範囲・2周目の明日より後の分には、勝手に進まない)
+  function vqueue(p, short) { return p.r2 ? (short && p.r2.today.length ? p.r2.today : p.r2.today.concat(p.r2.rest)) : (todayDone() ? p.night.concat(p.left) : p.left.concat(p.night)).concat(short ? [] : p.old); }
+  function ids(a) { return a.map(function (x) { return x.v; }); }
   function todayDone() { return !L.buildQueue(makeCtx()).next; }
+  function md(d) { return String(d).slice(5).replace('-', '/'); }
   function videoRow(x, o) {
     var pos = vposAll()[x.v], vid = (progress.vid || {})[x.v] || {}, pl = L.pageLabel(INDEX.vpages && INDEX.vpages[x.v]);
-    var note = [x.len ? '約' + x.len + '分' : '', o.wait ? '授業' + x.after + 'の後' : '', o.seen ? '見た日 ' + String(vid.seen).slice(5).replace('-', '/') : '', !o.seen && pos ? '続き ' + L.fmtSec(pos) + 'から' : '', canPlay() ? '' : (INDEX.vfile || {})[x.v] || '', o.page ? pl : ''].filter(Boolean).join('・');
-    return h('div', { class: 'vrow' }, h('div', { class: 'vname' }, h('b', { text: x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: note })),
-      o.wait ? null : playBtn(x.v), o.wait ? null : o.seen ? small('まだに戻す', function () { setSeen(x.v, false); }) : small('見た', function () { setSeen(x.v, true); }));
+    var note = [x.len ? '約' + x.len + '分' : '', o.rank ? '正答率 ' + Math.floor(x.rate * 100) + '%(' + x.n + '問)・前に見た日 ' + md(vid.seen) : '', o.wait ? '授業' + x.after + 'の後' : '', o.seen ? '見た日 ' + (vid.p ? md(vid.p) + '・' : '') + md(vid.seen) : o.r2 ? (x.at ? '前に見た日 ' + md(x.at) : 'はじめて見る') : '', !o.seen && pos ? '続き ' + L.fmtSec(pos) + 'から' : '', canPlay() ? '' : (INDEX.vfile || {})[x.v] || '', o.page ? pl : ''].filter(Boolean).join('・');
+    return h('div', { class: 'vrow' }, h('div', { class: 'vname' }, h('b', { text: (o.rank ? o.rank + '位 ' : '') + x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') }), h('div', { class: 'note', text: note })),
+      o.wait ? null : playBtn(x.v, o.ids), o.wait ? null : o.seen ? small('まだに戻す', function () { setSeen(x.v, false); }) : small('見た', function () { if (o.r2 || o.rank) markSeen(x.v); else setSeen(x.v, true); }));
   }
   function videoTab() {
     var root = h('div'), p = videoPlan(), first = vqueue(p)[0], total = ((INDEX.vorder || {}).order || []).length, vl;
@@ -4437,18 +4511,22 @@ button.small.vplay{margin:4px 8px 4px 0}
     if (first) {
       vl = vLabel(first.v); var pos = vposAll()[first.v];
       root.appendChild(h('div', { class: 'card' }, h('p', { class: 'kicker', text: '次に見る' }), h('p', { class: 'big', text: vl.big }), h('p', { class: 'note', text: (canPlay() ? '約' + first.len + '分' : vl.sub) + (pos ? '・前の続き ' + L.fmtSec(pos) + 'から' : '') })));
-      if (canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(first.v, function () { markSeen(first.v); }); }));
-      root.appendChild(btn('見た', function () { setSeen(first.v, true); }, canPlay() ? 'sec' : ''));
-    } else root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: '見られる動画は全部見ました' })));
-    root.appendChild(h('p', { class: 'note', text: '今日の授業の動画は、夜にここで見ます。見なかった分だけ、次の日の「きょう」に、授業の間へ分けて出ます。最後まで見ると、自動で「見た」になります。' }));
+      if (canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(first.v, function () { markSeen(first.v); }, nextOf(ids(vqueue(p, true).length ? vqueue(p, true) : p.old))); }));
+      root.appendChild(btn('見た', function () { if (p.r2) markSeen(first.v); else setSeen(first.v, true); }, canPlay() ? 'sec' : ''));
+    } else root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: p.r2 ? '2周目も全部見ました' : '見られる動画は全部見ました' })));
+    root.appendChild(h('p', { class: 'note', text: p.r2 ? '2周目です(' + p.r2.done + ' / ' + p.r2.total + '本)。毎日少しずつ「きょう」の問題の間に出ます。最後まで見ると、自動で「見た」になります。' : '今日の授業の動画は、夜にここで見ます。見なかった分だけ、次の日の「きょう」に、授業の間へ分けて出ます。最後まで見ると、自動で「見た」になります。' }));
     function list(title, a, o, note) {
       if (!a.length) return; root.appendChild(h('h2', { text: title })); if (note) root.appendChild(h('p', { class: 'note', text: note }));
-      a.forEach(function (x) { root.appendChild(videoRow(x, o)); });
+      if (o.top) root.appendChild(o.top);
+      var vs = ids(a); a.forEach(function (x, i) { root.appendChild(videoRow(x, Object.assign({}, o, { ids: vs, rank: o.ranked ? i + 1 : 0 }))); });
     }
     function mins(a) { return a.length + '本・約' + a.reduce(function (s, x) { return s + x.len; }, 0) + '分'; }
+    if (p.r2) { list('2周目:今日の分(' + mins(p.r2.today) + ')', p.r2.today, { r2: true }); list('2周目:この後の分(' + mins(p.r2.rest) + ')', p.r2.rest, { r2: true }, '先に見てもかまいません。'); }
     list('今夜見る(' + mins(p.night) + ')', p.night, {});
     list('前の日までの残り(' + mins(p.left) + ')', p.left, {}, '今日の「きょう」にも、授業の間に出ます。');
-    list('もう一度見るとよい', p.again, { seen: true }, '見たあとの一問一答で、正答率が低い範囲です。見なくても先へ進めます。');
+    if (p.again.length) {
+      list('もう一度見るとよい(' + mins(p.again) + ')', p.again, { ranked: true, top: canPlay() ? btn('1位から順に続けて再生', function () { var a = p.again[0].v; openPlayer(a, function () { markSeen(a); }, nextOf(ids(p.again)), true); }, first ? 'sec' : '') : null }, '見た後の一問一答で、正答率が60%より低い範囲です。低いものから順に並べています。見なくても先へ進めます。');
+    }
     list('前の範囲(' + mins(p.old) + ')', p.old, {}, '時間がある時に見てください。正答率が低い範囲のものだけ、学習の流れにも出ます。');
     list('この後の授業で見られるもの', p.next.slice(0, 5), { wait: true });
     if (p.seen.length) {
