@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"410dc177355a"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"24ddb0e26ab0"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -647,6 +647,8 @@ button.small.srt{flex:1 1 100%;text-align:left;line-height:1.5}
 .vctl .btn{flex:1;margin:0;padding:10px 4px}
 .vrates{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
 .vrates button.small{padding:6px 10px}
+button.small.arow{display:block;width:100%;text-align:left;margin:0 0 6px;padding:8px 10px;line-height:1.4}
+button.small.arow[aria-current=true]{border-color:var(--accent);border-width:3px;font-weight:700}
 button.small.vplay{margin:4px 8px 4px 0}
 @media(max-width:480px){nav button{font-size:14px;padding:0 1px;white-space:nowrap}}
 
@@ -2296,6 +2298,25 @@ button.small.vplay{margin:4px 8px 4px 0}
     Object.keys(got).forEach(function (v) { out.push(got[v]); });
     return out.sort(function (a, b) { return (a.rate - b.rate) || (b.ng - a.ng) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0) || (a.v < b.v ? -1 : 1); });
   };
+  /* 12/29 音声だけで流す一覧(本人の希望)。授業を全部終えた範囲の動画だけ(まだ見ていない動画も入れる)。
+     順位:「もう一度見るとよい」の順 → 直近14日の正答率が低い範囲から(10問以上解いた範囲) → まだ少ない範囲は古い時代から。
+     返り値 [{v, len, kind:'again'|'rate'|'none', rate, n}]。聞いても progress には何も書かない */
+  var AUDIO_DAYS = 14;
+  L.audioList = function (ctx0) {
+    var ctx = L.inOrder(ctx0), pg = ctx.progress || {}, vid = pg.vid || {}, vo = ctx.vorder || {}, done = pg.lessonDone || 0, q = vid.q || {}, no = {}, best = {}, ok = {}, out = [], got = {}, rest = [];
+    (ctx.lessons || []).forEach(function (l) { no[l.p || l.no] = l.no; });
+    (vo.order || []).forEach(function (v) { var a = vo.after[v]; if (typeof a === 'number' && a <= done) ok[v] = no[a] || a; });
+    (ctx.nen || []).forEach(function (s) {
+      var n = 0, k = 0, i, c; for (i = 0; i < AUDIO_DAYS; i++) { c = (q[L.addDays(ctx.today, -i)] || {})[s.id]; if (c) { n += c[0]; k += c[1]; } }
+      if (n >= VID_WEAK_N) (s.v || []).forEach(function (v) { if (!best[v] || k / n < best[v].rate) best[v] = { rate: k / n, n: n, ng: n - k }; });
+    });
+    function add(v, kind, r) { if (ok[v] === undefined || got[v]) return; got[v] = 1; out.push({ v: v, len: (ctx.vlen || {})[v] || 0, kind: kind, rate: r ? r.rate : null, n: r ? r.n : 0 }); }
+    L.againVideos(vid, ctx.nen, ctx.today).forEach(function (a) { add(a.v, 'again', a); });
+    (vo.order || []).forEach(function (v, i) { if (ok[v] !== undefined && !got[v]) rest.push({ v: v, i: i, b: best[v] }); });
+    rest.sort(function (x, y) { return x.b && y.b ? (x.b.rate - y.b.rate) || (y.b.ng - x.b.ng) || (ok[x.v] - ok[y.v]) || (x.i - y.i) : x.b ? -1 : y.b ? 1 : (ok[x.v] - ok[y.v]) || (x.i - y.i); });
+    rest.forEach(function (x) { add(x.v, x.b ? 'rate' : 'none', x.b); });
+    return out;
+  };
   // 続けて再生する時の次の動画。ids=始めた時の一覧、v=今の動画。今日もう見たものは飛ばす。無ければ null
   L.videoNext = function (ids, v, vid, today) {
     var i = (ids || []).indexOf(v), r = (ids || []).slice(i + 1).filter(function (x) { return ((vid || {})[x] || {}).seen !== today; });
@@ -3244,7 +3265,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   // XS 版は、動画の関数(XS.videoUrl。暗号のファイルを読んで blob の url を返す)がある時だけ再生できる
   if (XSV && typeof XSV.videoUrl === 'function' && typeof window.JP_VIDEO_SRC !== 'function') window.JP_VIDEO_SRC = function (v) { return XSV.videoUrl(v); };
   function canPlay() { return !XSV || typeof window.JP_VIDEO_SRC === 'function'; }
-  var vGate = L.videoGate(function (v) { return typeof window.JP_VIDEO_SRC === 'function' ? window.JP_VIDEO_SRC(v) : Promise.resolve(L.videoSrc(v, INDEX.vurl)); });
+  var vGate = L.videoGate(function (v) { return typeof window.JP_VIDEO_SRC === 'function' ? Promise.race([window.JP_VIDEO_SRC(v), new Promise(function (_, ng) { setTimeout(function () { ng(new Error('読み込みに時間がかかりすぎました')); }, 90000); })]) : Promise.resolve(L.videoSrc(v, INDEX.vurl)); }); // 返事が来ないまま、次が読めなくなるのを防ぐ
   function vLabel(v) { var l = L.videoLabel(v, (INDEX.vtitle || {})[v], (INDEX.vlen || {})[v], (INDEX.vfile || {})[v], canPlay()); if (!canPlay()) l.sub += '(置き場所:' + L.VIDEO_PLACE + ')'; else if (XSV) l.sub += '。' + L.VIDEO_SIZE; return l; }
   // 続けて再生する時の「次」。ids=画面に並んでいる順
   function nextOf(ids) { return ids ? function (v) { var n = L.videoNext(ids, v, progress.vid, today()); return n ? { v: n, seen: function () { markSeen(n); } } : null; } : null; }
@@ -3256,7 +3277,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   // 画面全体にかぶせる(下の画面が描き直されても、再生は止まらない)。onSeen=「見た」を押した時
   // getNext(v)=見終えた後に続けて再生するもの {v, seen}。無ければ null。iPhone で続けて再生できるように、同じ video に次を読み込む
   function openPlayer(v, onSeen, getNext, auto) { // auto=読めたらすぐ再生する
-    if (pv) closePlayer();
+    if (pv) closePlayer(); closeAudio();
     var prevFocus = document.activeElement, rate = +lsGet('jp:vrate') || 1, last = 0, ok = false, done = false, tm = null, gone = false, fixTo = 0, live = false, nx = null, nt = null;
     if (L.VIDEO_RATES.indexOf(rate) < 0) rate = 1;
     var vd = h('video', { controls: '', playsinline: '', preload: 'metadata' });
@@ -3333,6 +3354,91 @@ button.small.vplay{margin:4px 8px 4px 0}
     setRate(rate); document.body.appendChild(box); load(v, onSeen, auto); (pl.disabled ? box.querySelector('.vctl:last-of-type .btn') : pl).focus();
   }
   function closePlayer() { var p = pv; pv = null; if (p) p.close(); }
+
+  /* ---------- 音声だけで流す(12/29)。動画のファイルを <audio> で鳴らす。止めるまで一覧をくり返す。聞いても記録(progress)には書かない ---------- */
+  var au = null; // 開いている音声の画面
+  function closeAudio() { var a = au; au = null; if (a) a.close(); }
+  function audioList() { return L.audioList({ today: today(), progress: progress, lessons: lessonsList(), vorder: INDEX.vorder || { after: {}, order: [] }, vlen: INDEX.vlen || {}, nen: nenList() }); }
+  function audioPos() { var o = null; try { o = JSON.parse(lsGet('jp:audio') || 'null'); } catch (e) { o = null; } return o && o.v ? o : null; }
+  function openAudio(from) { // from={v,t}(前の続き)。無ければ1位から
+    if (pv) closePlayer(); closeAudio();
+    var list = audioList(); if (!list.length) return;
+    var i = 0, lap = 1, rate = +lsGet('jp:arate') || 1, ready = false, gone = false, fails = 0, tm = null, startAt = 0, want = true, last = 0, blobs = {}, seq = 0, srcSeq = 0, retry = false, fixTo = 0, prevFocus = document.activeElement;
+    if (L.VIDEO_RATES.indexOf(rate) < 0) rate = 1;
+    if (from) list.forEach(function (x, k) { if (x.v === from.v) { i = k; startAt = from.t || 0; } });
+    var ae = h('audio', { preload: 'auto' }), kick = h('p', { class: 'kicker' }), head = h('p', { class: 'q' }), why = h('p', { class: 'note' }), msg = h('p', { class: 'muted', role: 'status' }), time = h('p', { class: 'note' }), rates = h('div', { class: 'vrates' }), rows = h('div');
+    var pl = btn('止める', toggle), own = typeof window.JP_VIDEO_SRC === 'function'; // own=XS 版など。次を頼むと前の url が消えるので、受け取ったらすぐ写す
+    function whyText(x) { return x.kind === 'again' ? 'もう一度見るとよい・正答率 ' + Math.floor(x.rate * 100) + '%' : x.kind === 'rate' ? '正答率 ' + Math.floor(x.rate * 100) + '%(' + x.n + '問)' : 'まだ解いた数が少ない範囲'; }
+    function save() { if (ready) lsSet('jp:audio', JSON.stringify({ v: list[i].v, t: Math.floor(ae.currentTime) })); }
+    function drop(keep) { Object.keys(blobs).forEach(function (v) { if (keep.indexOf(v) < 0) { if (typeof blobs[v] === 'string') URL.revokeObjectURL(blobs[v]); delete blobs[v]; } }); }
+    function ahead() { // 次の1本を先に読み込む。電波が短く切れても止まりにくい。できない時は、そのまま普通に読む
+      if (list.length < 2) return; var v = list[(i + 1) % list.length].v; if (blobs[v] || !window.fetch) return; blobs[v] = 1;
+      function ng() { if (blobs[v] === 1) delete blobs[v]; }
+      function put(u) { copy(u).then(function (b) { if (gone || blobs[v] !== 1) URL.revokeObjectURL(b); else blobs[v] = b; }, ng); }
+      if (own) vGate.open(v, put, ng); else put(L.videoSrc(v, INDEX.vurl));
+    }
+    function copy(u) { return fetch(u).then(function (r) { if (!r.ok) throw new Error('x'); return r.blob(); }).then(function (b) { return URL.createObjectURL(b); }); }
+    function show() {
+      var x = list[i]; kick.textContent = '音声だけ ' + (i + 1) + ' / ' + list.length + '本(' + lap + '周目)'; head.textContent = vLabel(x.v).big; why.textContent = whyText(x); time.textContent = '';
+      Array.prototype.forEach.call(rows.children, function (r, k) { if (k === i) r.setAttribute('aria-current', 'true'); else r.removeAttribute('aria-current'); });
+      try { if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new window.MediaMetadata({ title: vLabel(x.v).big, artist: '時の糸', album: (i + 1) + ' / ' + list.length }); } catch (e) { /* 無くてもよい */ }
+    }
+    function drawRows() {
+      rows.textContent = ''; list.forEach(function (x, k) { rows.appendChild(h('button', { class: 'small arow', type: 'button', text: (k + 1) + '. ' + x.v + ' ' + ((INDEX.vtitle || {})[x.v] || '') + (x.len ? '(約' + x.len + '分)' : ''), onclick: function () { i = k; startAt = 0; want = true; load(); } })); });
+    }
+    function load() {
+      var v = list[i].v, my = ++seq; clearTimeout(tm); ready = retry = false; ae.pause(); show(); msg.textContent = '読み込んでいます…'; pl.textContent = want ? '止める' : '再生'; drop([v]); if (blobs[v] === 1) delete blobs[v];
+      function put(u) { if (gone || my !== seq) return; ae.src = u; srcSeq = my; clearTimeout(tm); tm = setTimeout(function () { if (my === seq && !ready) bad(); }, 30000); fixTo = Date.now() + 1500; ae.defaultPlaybackRate = ae.playbackRate = rate; if (want) play(); }
+      if (typeof blobs[v] === 'string') put(blobs[v]); else if (!own) put(L.videoSrc(v, INDEX.vurl)); else vGate.open(v, function (u) { copy(u).then(function (b) { if (gone || my !== seq) { URL.revokeObjectURL(b); return; } blobs[v] = b; put(b); }, function () { put(u); }); }, function () { if (my === seq) bad(); });
+    }
+    function play() { want = true; var p = ae.play(); if (p && p.catch) p.catch(function (e) { if (gone || !e || e.name === 'AbortError' || ae.error) return; want = false; pl.textContent = '再生'; msg.textContent = '「再生」を押すと始まります。'; }); }
+    function toggle() {
+      if (want && !ready) { want = false; if (retry) { clearTimeout(tm); retry = false; } msg.textContent = '止めました。'; pl.textContent = '再生'; } // 読み込み中・電波待ちの間も止められる
+      else if (ae.paused) { if (ready) play(); else { want = true; load(); } } else { want = false; ae.pause(); }
+    }
+    function wake() { if (gone || document.hidden || !want || !ae.paused) return; if (ready) play(); else if (retry) load(); } // 画面に戻った時・電波が戻った時に、止まっていたら続ける
+    function step(d) { // 最後の次は1位に戻る。その時、最新の成績で並べ直す
+      startAt = 0; i += d;
+      if (i >= list.length) { var n = audioList(); if (n.length) list = n; i = 0; lap++; drawRows(); } else if (i < 0) i = list.length - 1;
+      load();
+    }
+    function back() { if (ready && ae.currentTime > 5) { ae.currentTime = 0; if (want) play(); } else step(-1); }
+    function seek(d) { if (ready) ae.currentTime = L.videoSeek(ae.currentTime, d, ae.duration); }
+    function bad() { // 読めない1本は飛ばす。続けて3本だめなら、電波が戻るまで15秒ごとに試す
+      if (gone) return; clearTimeout(tm); fails++; var bv = blobs[list[i].v]; if (typeof bv === 'string') URL.revokeObjectURL(bv); delete blobs[list[i].v]; ready = false; seq++;
+      if (!want) { msg.textContent = '読み込めませんでした。「再生」を押すと、もう一度試します。'; return; }
+      retry = true;
+      if (fails < 3 && list.length > 1) { msg.textContent = '読み込めなかったので、次へ進みます。'; tm = setTimeout(function () { step(1); }, 1500); }
+      else { msg.textContent = '読み込めません(電波が悪いようです)。15秒ごとに試します。'; tm = setTimeout(load, 15000); }
+    }
+    function setRate(x) { rate = x; ae.defaultPlaybackRate = ae.playbackRate = x; lsSet('jp:arate', String(x)); Array.prototype.forEach.call(rates.children, function (b) { b.setAttribute('aria-pressed', String(+b.getAttribute('data-r') === x)); }); }
+    ae.addEventListener('loadedmetadata', function () { if (gone || srcSeq !== seq) return; ready = true; clearTimeout(tm); if (!want) { msg.textContent = ''; pl.textContent = '再生'; } ae.playbackRate = rate; if (startAt > 5 && startAt < ae.duration - 5) ae.currentTime = startAt; startAt = 0; });
+    ae.addEventListener('ratechange', function () { if (ae.playbackRate !== rate && Date.now() < fixTo) ae.playbackRate = rate; });
+    ae.addEventListener('playing', function () { if (!ready) return; fails = 0; clearTimeout(tm); msg.textContent = ''; pl.textContent = '止める'; ahead(); });
+    ae.addEventListener('waiting', function () { if (!ready || !want || ae.ended) return; msg.textContent = '読み込みを待っています…'; clearTimeout(tm); tm = setTimeout(function () { if (gone || !ready || !want) return; startAt = ae.currentTime; load(); }, 30000); }); // 30秒進まなければ、続きから読み直す
+    ae.addEventListener('pause', function () { if (ae.ended || !ready) return; clearTimeout(tm); pl.textContent = '再生'; save(); });
+    ae.addEventListener('timeupdate', function () { if (!ready) return; time.textContent = L.fmtSec(ae.currentTime) + ' / ' + L.fmtSec(ae.duration); if (Math.abs(ae.currentTime - last) >= 5) { last = ae.currentTime; save(); } });
+    ae.addEventListener('ended', function () { if (!gone && ready) step(1); });
+    function onErr() { if (!gone && srcSeq === seq && ae.getAttribute('src')) bad(); }
+    ae.addEventListener('error', onErr);
+    L.VIDEO_RATES.forEach(function (x) { rates.appendChild(h('button', { class: 'small', type: 'button', 'data-r': String(x), text: x + '倍', onclick: function () { setRate(x); } })); });
+    function onKey(e) {
+      var a = L.videoKey(e); if (e.key === 'Tab' || e.key === 'Enter') { e.stopPropagation(); return; }
+      e.stopPropagation(); if (!a) return; e.preventDefault(); if (a === 'close') closeAudio(); else if (a === 'toggle') { if (!e.repeat) toggle(); } else seek(a === 'back' ? -10 : 10);
+    }
+    var acts = { play: play, pause: function () { want = false; ae.pause(); }, previoustrack: back, nexttrack: function () { step(1); }, seekbackward: function () { seek(-10); }, seekforward: function () { seek(10); } }; // イヤホンや、画面を消した時の操作
+    function media(on) { for (var k in acts) try { if (navigator.mediaSession) navigator.mediaSession.setActionHandler(k, on ? acts[k] : null); } catch (e) { /* 使えない操作は飛ばす */ } try { if (!on && navigator.mediaSession) navigator.mediaSession.metadata = null; } catch (e) { /* 無くてもよい */ } }
+    var box = h('div', { class: 'vbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': '復習動画を音声だけで流す' }, h('div', { class: 'vin' }, kick, head, why, ae, time, msg,
+      h('div', { class: 'vctl' }, btn('10秒戻る', function () { seek(-10); }, 'sec'), pl, btn('10秒進む', function () { seek(10); }, 'sec')),
+      h('div', { class: 'vctl' }, btn('前へ', back, 'sec'), btn('次へ', function () { step(1); }, 'sec'), btn('おわる', function () { closeAudio(); }, 'sec')), rates,
+      h('p', { class: 'note', text: '止めるまで、くり返し流れます。聞いても「見た」にはなりません。' }), h('h2', { text: '流す順' }), rows));
+    document.addEventListener('keydown', onKey, true); document.addEventListener('visibilitychange', save); document.addEventListener('visibilitychange', wake); window.addEventListener('online', wake); window.addEventListener('pagehide', save);
+    au = { close: function () {
+      save(); gone = true; seq++; clearTimeout(tm); vGate.close(); media(false); document.removeEventListener('keydown', onKey, true); document.removeEventListener('visibilitychange', save); document.removeEventListener('visibilitychange', wake); window.removeEventListener('online', wake); window.removeEventListener('pagehide', save);
+      ae.pause(); ae.removeAttribute('src'); ae.load(); drop([]); box.remove(); if (tab === 'video') render(); if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+    } };
+    drawRows(); setRate(rate); media(true); document.body.appendChild(box); load(); pl.focus();
+  }
 
   /* ---------- きょう ---------- */
   function describe(t) {
@@ -4514,6 +4620,11 @@ button.small.vplay{margin:4px 8px 4px 0}
       if (canPlay()) root.appendChild(btn('動画を見る', function () { openPlayer(first.v, function () { markSeen(first.v); }, nextOf(ids(vqueue(p, true).length ? vqueue(p, true) : p.old))); }));
       root.appendChild(btn('見た', function () { if (p.r2) markSeen(first.v); else setSeen(first.v, true); }, canPlay() ? 'sec' : ''));
     } else root.appendChild(h('div', { class: 'card' }, h('p', { class: 'big', text: p.r2 ? '2周目も全部見ました' : '見られる動画は全部見ました' })));
+    var al = canPlay() ? audioList() : [], ap = audioPos();
+    if (al.length) {
+      root.appendChild(btn('音声だけで流す(' + mins(al) + 'をくり返し)', function () { openAudio(); }, 'sec'));
+      if (ap && al.some(function (x) { return x.v === ap.v; })) root.appendChild(btn('音声の続きから(' + ap.v + ' ' + ((INDEX.vtitle || {})[ap.v] || '') + ' ' + L.fmtSec(ap.t) + ')', function () { openAudio(ap); }, 'sec'));
+    }
     root.appendChild(h('p', { class: 'note', text: p.r2 ? '2周目です(' + p.r2.done + ' / ' + p.r2.total + '本)。毎日少しずつ「きょう」の問題の間に出ます。最後まで見ると、自動で「見た」になります。' : '今日の授業の動画は、夜にここで見ます。見なかった分だけ、次の日の「きょう」に、授業の間へ分けて出ます。最後まで見ると、自動で「見た」になります。' }));
     function list(title, a, o, note) {
       if (!a.length) return; root.appendChild(h('h2', { text: title })); if (note) root.appendChild(h('p', { class: 'note', text: note }));
