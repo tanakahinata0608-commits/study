@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"24ddb0e26ab0"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"d5bd400fd6d0"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -752,6 +752,23 @@ button.small.vplay{margin:4px 8px 4px 0}
     while (hi - lo > 60) { mid = (lo + hi) / 2; if (run(mid).length <= days.length) hi = mid; else lo = mid; }
     var behind = hi > DAY_SEC_MAX; r = run(behind ? DAY_SEC_MAX : hi);
     return { target: r[0].n, remaining: remaining, behind: behind, finish: r[r.length - 1].d, secs: Math.round(r[0].t), per: Math.round(behind ? DAY_SEC_MAX : hi), days: r };
+  };
+  /* 1/1 次の勉強日に見る Try IT の本数(本人の希望)。次の朝に決まる本数と同じ計算を、今の記録で先にする。休みの日と共通テストの日は飛ばす。
+     返り値 {date, n, nAll(今夜の復習動画を全部見た時の本数), from, to(見る順の最初と最後の授業), watch(見る時間・秒), secs(1日の見込み・秒)}。1周目の授業が残っていなければ null。記録は変えない */
+  L.tomorrowPlan = function (ctx0) {
+    var pg = ctx0.progress || {}, ls = ctx0.lessons || [], done = pg.lessonDone || 0, off = L.normPlan(ctx0.plan).offDays, d = L.addDays(ctx0.today, 1), g = 0; if (done >= ls.length) return null;
+    while (g++ < 60 && (off.indexOf(d) >= 0 || D.KYOTSU.indexOf(d) >= 0)) d = L.addDays(d, 1);
+    if (d >= D.EXAM) return null;
+    var c = {}, p2 = {}, k, st = pg.step || {}, vid = pg.vid || {}, v2 = {}, plan = L.normPlan(ctx0.plan);
+    for (k in ctx0) c[k] = ctx0[k]; for (k in pg) p2[k] = pg[k];
+    c.today = d; c.progress = p2; c.dueAll = ctx0.cards ? L.dueItems(ctx0.cards, d, 1e6).length : null;
+    p2.step = { date: d, startLesson: done, done: {}, videoSeen: st.videoSeen || {} };
+    function target() { return plan.roundEnd ? L.timeTarget(c) : L.dailyTarget({ plan: plan, total: ls.length, lessonDone: done, today: d }); }
+    var t = target(); for (k in vid) v2[k] = vid[k];
+    L.videoPlan(ctx0).night.forEach(function (x) { v2[x.v] = { seen: ctx0.today }; }); p2.vid = v2;
+    var all = target(), next = L.inOrder(ctx0).lessons.slice().sort(function (a, b) { return a.p - b.p; }).filter(function (l) { return l.p > done && l.p <= done + t.target; });
+    var see = next.filter(function (l) { return !(st.videoSeen || {})[l.no]; });
+    return { date: d, n: see.length, nAll: see.length + all.target - t.target, from: see[0] || null, to: see[see.length - 1] || null, watch: see.reduce(function (s, l) { return s + L.lessonSeconds(l.sec, plan.speed); }, 0), secs: t.secs || 0 };
   };
   L.projectFinish = function (remaining, perDay, today, off) {
     var d = today, o = off || [], left = remaining, g = 0;
@@ -3465,6 +3482,18 @@ button.small.vplay{margin:4px 8px 4px 0}
     }
     return { k: '', big: '', btn: '' };
   }
+  // 次の勉強日に見る Try IT の本数。end=今日の分が終わった後
+  function tomorrowCard(end) {
+    var cx = makeCtx(); cx.cards = dueCards(); var t = L.tomorrowPlan(cx), first = L.addDays(today(), 1), day = t && t.date === first ? 'あした' : t ? (+t.date.slice(5, 7)) + '/' + (+t.date.slice(8)) : 'あした'; if (!t && !end) return null;
+    var c = h('div', { class: 'card' }, h('p', { class: 'kicker', text: end ? day + 'の Try IT' : '今日ここでやめた時の、' + day + 'の Try IT' }));
+    if (!t) { if (phaseNow().name === 'r1') c.appendChild(h('p', { text: '見る授業はありません(1周目の授業は全部終わりました)。' })); else return null; return c; }
+    c.appendChild(h('p', { class: 'big', text: t.n + '本' + (t.watch ? '(見る時間 約' + L.fmtDur(t.watch) + ')' : '') }));
+    if (t.from) c.appendChild(h('p', { text: '授業' + t.from.no + ' ' + t.from.title + (t.to !== t.from ? ' 〜 授業' + t.to.no + ' ' + t.to.title : '') }));
+    if (t.nAll !== t.n) c.appendChild(h('p', { class: 'note', text: '今夜の復習動画を全部見ると ' + t.nAll + '本になります。' }));
+    if (t.secs) c.appendChild(h('p', { class: 'note', text: '一問一答や白紙も入れて、全部で約' + L.fmtDur(t.secs) + 'の見込みです。' }));
+    return c;
+  }
+  var tmOpen = false;
   function taskNext() { var t = L.buildQueue(makeCtx()).next; return t && t.type === 'rvideo' ? { v: t.v, seen: function () { doTask(t); } } : null; } // 流れの中では、次の課題も動画の時だけ続ける
   function doTask(t) {
     var st = progress.step;
@@ -3525,6 +3554,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     } else if (!next) {
       c.appendChild(h('p', { class: 'kicker', text: '今日' })); c.appendChild(h('p', { class: 'big', text: '今日はおしまい' }));
       L.endLines(makeCtx(), ph).forEach(function (t) { c.appendChild(h('p', { text: t })); });
+      var tc = tomorrowCard(true); if (tc) { root.appendChild(c); c = tc; }
       root.appendChild(c); root.appendChild(videoLink(videoPlan().night.length > 0));
       var tw = L.todayWrong(allCards(), info, today(), 20, st.ag);
       if (tw.length) root.appendChild(btn('今日の×だけ もう一度(' + tw.length + '問・約' + Math.max(1, Math.round(tw.length * L.SEC_PER_Q / 60)) + '分)', function () { startSession({ key: 'again', kind: 'again', owner: 'today', items: tw }).catch(function () { main.appendChild(h('p', { class: 'warn', text: '問題を読み込めませんでした。もう一度押してください。' })); }); }, 'sec'));
@@ -3545,6 +3575,10 @@ button.small.vplay{margin:4px 8px 4px 0}
     if (!study && st.behind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.finish || '?') + ' に一巡です(1日' + (st.per ? L.fmtDur(L.DAY_SEC_MAX) : '16本') + 'が上限)。' }));
     if (!study && st.per) root.appendChild(h('p', { class: 'note', text: '1日の量は、所要時間が同じになるように決めています。きょうは ' + st.target + '本・全部で約' + L.fmtDur(st.secs) + '(休憩と、夜の復習動画も入れて)。' }));
     if (!off && next) root.appendChild(videoLink());
+    if (!off && next && !study) {
+      root.appendChild(btn(tmOpen ? 'あしたの本数を閉じる' : 'あしたの Try IT の本数を見る', function () { tmOpen = !tmOpen; render(); }, 'sec'));
+      if (tmOpen) { var tn = tomorrowCard(false); if (tn) root.appendChild(tn); }
+    }
     if (plan.note) root.appendChild(h('p', { class: 'note', text: plan.note }));
     return root;
   }
