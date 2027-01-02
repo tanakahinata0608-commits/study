@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja">
 <head>
-<script>window.XS_CONF={"app":"tokinoito","version":"d5bd400fd6d0"};</script>
+<script>window.XS_CONF={"app":"tokinoito","version":"2a296d8f1c50"};</script>
 <script>
 /* XS 版の土台(window.XS)。素の JS・外の部品なし。iOS 18 の Safari で動く書き方。
  * - 暗号:XS1 + IV(12) + AES-256-GCM(設計書「暗号の形」)。tools/xs_crypto.py と同じ形。
@@ -669,7 +669,7 @@ button.small.vplay{margin:4px 8px 4px 0}
   'use strict';
   var L = {};
   var BASE_LESSON = 4;
-  var DEFAULT_PLAN = { perDay: 12, speed: 1.25, roundEnd: '', stage: 'kyotsu', offDays: [], round: 1, stars: [3], note: '' };
+  var DEFAULT_PLAN = { perDay: 12, speed: 1.25, roundEnd: '', stage: 'kyotsu', offDays: [], round: 1, stars: [3], note: '', extra: null };
   var FLOW_NEW_MAX = 2, FLOW_REVIEW_MAX = 10, FLOW_SEC_PER_CENTURY = 180, FLOW_SEC_PER_Q = 15, FLOW_SEC_PAIR = 45, FLOW_SEC_SORT = 40, FLOW_SORT_MAX = 5;
   var SEC_PER_Q = 12, REVIEW_MAX = 70, REVIEW_MAX2 = 100, DAY_MAX = 16, MISS_RATE = 0.3, HAK_SEC = 300, ROUND_HAK_SEC = 900, BREAK_SEC = 450, DAY_SEC_MAX = 6 * 3600, INTERVALS = [1, 3, 7];
   L.DAY_SEC_MAX = DAY_SEC_MAX; L.BASE_LESSON = BASE_LESSON; L.REVIEW_MAX = REVIEW_MAX; L.REVIEW_MAX2 = REVIEW_MAX2; L.DAY_MAX = DAY_MAX; L.SEC_PER_Q = SEC_PER_Q;
@@ -3493,6 +3493,44 @@ button.small.vplay{margin:4px 8px 4px 0}
     if (t.secs) c.appendChild(h('p', { class: 'note', text: '一問一答や白紙も入れて、全部で約' + L.fmtDur(t.secs) + 'の見込みです。' }));
     return c;
   }
+  /* 1/2 今日の内訳(本人の希望):動画・その範囲の一問一答・復習・追加の一問一答の、残りの数と時間。
+     追加の一問一答は plan.extra = {'日付': {u: [単元], x: ×だけの問題数}}(学習管理のチャットが plan/current に書く)。時間は空欄1つ15秒 */
+  var EXTRA_SEC = 15;
+  function extraToday() {
+    var e = (plan.extra || {})[today()]; if (!e) return null;
+    var us = e.u || [], all = allCards(), r = { units: us, all: 0, n: 0, secs: 0, x: e.x || 0 };
+    INDEX.units.forEach(function (u) {
+      if (us.indexOf(u.t) < 0) return;
+      Object.keys(u.q).forEach(function (id) {
+        var i = info[id], left = 0; if (!i || i.star < 1) return;
+        r.all++;
+        i.v.forEach(function (v, k) { var c = all[L.blankKey(id, k)]; if (!i.x[k] && !(c && c.last === today())) left++; });
+        if (left) { r.n++; r.secs += left * EXTRA_SEC; }
+      });
+    });
+    r.secs += r.x * EXTRA_SEC; return r;
+  }
+  function breakdown(q, rate) { // q=今日の残り。q が無い日(アプリは休み)は追加だけ
+    var rows = [], sum = 0, all = q ? q.tasks : [], used = [];
+    function add(name, num, secs) { rows.push([name, num, secs ? '約' + L.fmtDur(secs) : '0分']); sum += secs; }
+    function part(types) { var ts = all.filter(function (t) { return types.indexOf(t.type) >= 0; }); used = used.concat(ts); var p = { tasks: ts }; return { ts: ts, secs: L.estimateQueue(p, plan.speed) + L.estimateMore(p, rate) }; }
+    function cnt(ts) { return ts.reduce(function (a, t) { return a + (t.ids ? t.ids.length : t.n || 0); }, 0); }
+    if (q) {
+      var r1 = q.mode === 'r1', a = part(['video']), b = part(['quiz']), c = part(['review', 'flowreview']), d = part(['rgroup', 'xgroup', 'hist', 'once']);
+      if (r1) { add('動画(Try IT)', a.ts.length + '本', a.secs); add('動画の範囲の一問一答', cnt(b.ts) + '問', b.secs); }
+      if (d.ts.length || !r1) add('授業ごとの一問一答', cnt(d.ts) + '問', d.secs);
+      add('復習', cnt(c.ts) + '問', c.secs);
+      var o = { tasks: all.filter(function (t) { return used.indexOf(t) < 0; }) };
+      if (o.tasks.length) add('そのほか(白紙・年表・休憩など)', o.tasks.length + '個', L.estimateQueue(o, plan.speed) + L.estimateMore(o, rate));
+    }
+    var e = extraToday();
+    if (e) add('追加の一問一答', (e.n || !e.units.length ? e.n + '問' : '済み') + (e.x ? '+×だけ' + e.x + '問' : ''), e.secs);
+    if (!rows.length || (!sum && !e)) return null;
+    var t = h('table', { class: 't' }, h('tr', {}, h('th', { text: '今日の残り' }), h('th', { text: '数' }), h('th', { text: '時間' })));
+    rows.forEach(function (x) { t.appendChild(h('tr', {}, h('td', { text: x[0] }), h('td', { text: x[1], style: x[1].length < 7 ? 'white-space:nowrap' : false }), h('td', { text: x[2] }))); });
+    t.appendChild(h('tr', {}, h('th', { text: '合計' }), h('th', { text: '' }), h('th', { text: '約' + L.fmtDur(sum) })));
+    return h('div', { class: 'card' }, t, e && e.units.length ? h('p', { class: 'note', text: '追加の一問一答は、下の「一問一答」で ★3・★2・★1(無印は外す)・100問にして、単元 ' + e.units.join('、') + ' を1つずつ。' + (e.x ? '最後に単元を「すべて」に戻し、「×だけ」で' + e.x + '問。' : '') }) : null, !e && q && q.mode === 'r1' ? h('p', { class: 'note', text: '今日は、追加の一問一答はありません。' }) : null);
+  }
   var tmOpen = false;
   function taskNext() { var t = L.buildQueue(makeCtx()).next; return t && t.type === 'rvideo' ? { v: t.v, seen: function () { doTask(t); } } : null; } // 流れの中では、次の課題も動画の時だけ続ける
   function doTask(t) {
@@ -3546,6 +3584,7 @@ button.small.vplay{margin:4px 8px 4px 0}
     root.appendChild(h('p', { class: 'phase', text: ph.label }));
     if (ph.rest) { // 共通テスト・早稲田教育の日と、おしまい
       c.appendChild(h('p', { class: 'kicker', text: '今日' })); c.appendChild(h('p', { class: 'big', text: ph.msg })); root.appendChild(c);
+      var bx = plan.extra && plan.extra[today()] ? breakdown(null) : null; if (bx) root.appendChild(bx);
       return root;
     }
     if (off) {
@@ -3570,6 +3609,7 @@ button.small.vplay{margin:4px 8px 4px 0}
       h('div', {}, h('b', { text: String(study ? q.remainQ : q.remainLessons) }), h('span', { text: study ? '今日の残り(問)' : '今日の残り(本)' })),
       h('div', {}, h('b', { text: L.fmtDur(est) }), h('span', { text: '見込み時間' })),
       h('div', {}, h('b', { text: String(dueN) }), h('span', { text: '今日の復習' + (dueMore > 0 ? '(ほかに' + dueMore + ')' : '') }))));
+    var bd = off ? null : breakdown(q, st.q >= 30 ? 1 - st.ok / st.q : null); if (bd) root.appendChild(bd);
     if (!off && L.lateR1(today(), ph)) root.appendChild(h('p', { class: 'warn', text: '1周目が、あと' + (lessonsList().length - progress.lessonDone) + '本 残っています。復習は、★3の×を先に出します。' }));
     if (study && st.rBehind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.rFinish || '?') + ' に終わります(1日' + L.dayQMax(ph.round) + '問が上限)。' + (ph.round === '2' ? '近代・現代から先に出します。' : '') }));
     if (!study && st.behind) root.appendChild(h('p', { class: 'warn', text: 'この調子だと ' + (st.finish || '?') + ' に一巡です(1日' + (st.per ? L.fmtDur(L.DAY_SEC_MAX) : '16本') + 'が上限)。' }));
